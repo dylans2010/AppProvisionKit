@@ -87,6 +87,22 @@ export interface CodeView {
   revokedAt: string | null;
   revokedBy: string | null;
   disabledAt: string | null;
+  profileIds?: string[];
+  capabilityGrants?: string[];
+  capabilityDenies?: string[];
+  groupIds?: string[];
+  templateId?: string | null;
+  campaignId?: string | null;
+  scope?: { applicationIds: string[]; environments: APEnvironment[] } | null;
+  dependencies?: { type: string; targetId?: string | null }[];
+  upgradePolicy?: { mode: "additive" | "replace" | "reject"; replaceProfileIds?: string[] } | null;
+  rotation?: {
+    rotatedFromCodeId?: string | null;
+    replacedByCodeId?: string | null;
+    transitionEndsAt?: string | null;
+    immediate?: boolean;
+    rotatedAt?: string | null;
+  } | null;
 }
 
 export interface DeviceView {
@@ -172,6 +188,8 @@ export interface StorageHealthView {
 export interface AdminSessionView {
   authenticated: boolean;
   username: string | null;
+  role?: "owner" | "admin" | "operator" | "viewer";
+  mfaEnabled?: boolean;
   csrfToken: string | null;
   expiresAt: string | null;
   config: {

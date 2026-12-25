@@ -25,10 +25,10 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
 export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {
   try {
     const { id } = await context.params;
-    const { service, admin } = await requireAdminRoute(request);
+    const { admin, services } = await requireAdminRoute(request);
     const environment = requireEnvironmentQuery(request);
     const body = await parseJsonBody(request);
-    const result = await service.createCodes(id, environment, body, admin.username);
+    const result = await services.advanced.createCodesAdvanced(id, environment, body, admin.username);
     return NextResponse.json(result, { status: 201 });
   } catch (error) {
     return handleApiError(error);

@@ -83,7 +83,10 @@ async function main() {
 
   const hash = derive(password);
   console.log("Add this line to Console/.env.local:");
-  console.log(`AP_ADMIN_PASSWORD_HASH=${hash}`);
+  // Next.js expands `$name` references in .env values, so escape each `$` for the file format.
+  console.log(`AP_ADMIN_PASSWORD_HASH="${hash.replace(/\$/g, "\\$")}"`);
+  console.log("");
+  console.log("Keep the backslash before each $ when you paste it into .env.local. In a hosting dashboard, paste the raw value instead.");
   console.log("");
   console.log(`Alongside AP_ADMIN_USERNAME=<your admin username>.`);
   console.log("Do not paste the plaintext password or this hash into chat, tickets or commits.");

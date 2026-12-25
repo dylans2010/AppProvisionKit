@@ -275,6 +275,9 @@ final class FakeProvisionServer: @unchecked Sendable {
     var refreshStatus: String = "valid"
     var refreshMessage: String?
     var policyRequestCount = 0
+    var snapshotRequestCount = 0
+    /// When set, `/api/v1/snapshot` returns this envelope. When nil the endpoint returns 404 (legacy server).
+    var snapshotEnvelope: APSnapshotEnvelope?
     var verifyRequestCount = 0
     var refreshRequestCount = 0
     var revokeRequestCount = 0
@@ -324,6 +327,12 @@ final class FakeProvisionServer: @unchecked Sendable {
             policyRequestCount += 1
             if let fail = failPolicyWith { throw fail }
             return try encodedResponse(request, APPolicyResponse(policyToken: policyToken))
+        case "/api/v1/snapshot":
+            snapshotRequestCount += 1
+            if let snapshotEnvelope {
+                return try encodedResponse(request, snapshotEnvelope)
+            }
+            return try jsonResponse(request, ["error": ["code": "not_found", "message": "Not found"]], status: 404)
         case "/api/v1/devices/register":
             return try encodedResponse(request, APDeviceRegisterResponse(
                 deviceId: "ap_inst_test",

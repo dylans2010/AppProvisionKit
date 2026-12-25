@@ -1,6 +1,8 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
+import { AccountSecurity } from "@/components/AccountSecurity";
 import { AppShell } from "@/components/AppShell";
 import { useConsole } from "@/components/Providers";
 import { Badge, ErrorNotice, LoadingState } from "@/components/ui";
@@ -86,6 +88,27 @@ function SettingsContent() {
       </div>
 
       {error ? <ErrorNotice message={error} onRetry={() => void load()} /> : null}
+
+      <div className="card">
+        <div className="card-header">
+          <h2 className="card-title">Infrastructure, security and developer tools</h2>
+        </div>
+        <div className="card-body">
+          <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
+            <Link href="/settings/vercel" className="btn btn-primary">Vercel Integration</Link>
+            <Link href="/onboarding" className="btn">Setup checklist</Link>
+            <Link href="/storage-management" className="btn">Storage Management</Link>
+            <Link href="/signing-keys" className="btn">Signing Keys</Link>
+            <Link href="/admin-sessions" className="btn">Administrative Sessions</Link>
+            <Link href="/api-credentials" className="btn">API Credentials</Link>
+            <Link href="/sdk-integration" className="btn">SDK Integration</Link>
+            <Link href="/api-documentation" className="btn">API Documentation</Link>
+            <Link href="/webhooks" className="btn">Webhooks</Link>
+          </div>
+        </div>
+      </div>
+
+      <AccountSecurity />
 
       {settings ? (
         <>

@@ -1,0 +1,404 @@
+openapi: 3.1.0
+info:
+  title: AppProvisionKit API
+  version: 1.0.0
+  description: >-
+    Versioned HTTP API for AppProvisionKit. Public endpoints are used by the Swift package with a developer-owned
+    backend. Administrative endpoints require an authenticated administrator session cookie and CSRF header.
+    All errors use the envelope { "error": { "code": string, "message": string, "requestId": string } }.
+servers:
+  - url: http://localhost:3000
+    description: Local console (use your own developer-owned deployment URL in production)
+tags:
+  - name: Public
+  - name: Access requests
+  - name: Device proof of possession
+  - name: Admin - application scoped
+  - name: Admin - system
+components:
+  securitySchemes:
+    bearerAuthorization:
+      type: http
+      scheme: bearer
+      description: Signed ES256 authorization token returned by /api/v1/codes/redeem or an access-request claim.
+    adminSession:
+      type: apiKey
+      in: cookie
+      name: ap_admin_session
+  parameters:
+    applicationId:
+      name: applicationId
+      in: query
+      required: true
+      schema: { type: string }
+    environment:
+      name: environment
+      in: query
+      required: true
+      schema: { type: string, enum: [development, beta, production] }
+    installationId:
+      name: installationId
+      in: query
+      required: true
+      schema: { type: string, minLength: 8 }
+    requestToken:
+      name: x-ap-request-token
+      in: header
+      required: true
+      schema: { type: string }
+    csrf:
+      name: x-ap-csrf
+      in: header
+      required: false
+      description: Required for authenticated admin mutations. The value comes from /api/auth/session.
+      schema: { type: string }
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, requestId]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            requestId: { type: string }
+    PublicContext:
+      type: object
+      required: [applicationId, environment, bundleIdentifier, appVersion, buildNumber, sdkVersion, installationId]
+      properties:
+        applicationId: { type: string }
+        environment: { type: string, enum: [development, beta, production] }
+        bundleIdentifier: { type: string }
+        appVersion: { type: string }
+        buildNumber: { type: string }
+        sdkVersion: { type: string }
+        installationId: { type: string }
+        accountId: { type: string, nullable: true }
+    SnapshotResponse:
+      type: object
+      properties:
+        snapshotToken: { type: string, description: JWS ES256 with payload typ "ap-snapshot" }
+        snapshotRevision: { type: string }
+        issuedAt: { type: integer }
+        expiresAt: { type: integer }
+        snapshot:
+          type: object
+          properties:
+            typ: { type: string, const: ap-snapshot }
+            applicationID: { type: string }
+            environment: { type: string }
+            issuedAt: { type: integer }
+            expiresAt: { type: integer }
+            snapshotRevision: { type: string }
+            public: { type: object, additionalProperties: true }
+            authorized:
+              type: [object, "null"]
+              additionalProperties: true
+              description: Present only when a valid Authorization bearer token is supplied.
+    AccessRequestCreate:
+      type: object
+      required: [context]
+      properties:
+        context: { $ref: "#/components/schemas/PublicContext" }
+        displayName: { type: string, description: Collected only when enabled in configuration. }
+        email: { type: string }
+        reason: { type: string }
+        metadata: { type: object, additionalProperties: { type: string } }
+paths:
+  /api/v1/health:
+    get:
+      tags: [Public]
+      summary: Service and storage health
+      responses:
+        "200": { description: Healthy }
+        "503": { description: Storage unavailable }
+  /api/v1/policy:
+    get:
+      tags: [Public]
+      summary: Signed application policy token
+      parameters:
+        - { name: applicationId, in: query, required: true, schema: { type: string } }
+        - { name: environment, in: query, required: true, schema: { type: string, enum: [development, beta, production] } }
+        - { name: installationId, in: query, required: true, schema: { type: string } }
+        - { name: bundleIdentifier, in: query, required: true, schema: { type: string } }
+        - { name: appVersion, in: query, required: true, schema: { type: string } }
+        - { name: buildNumber, in: query, required: true, schema: { type: string } }
+        - { name: sdkVersion, in: query, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "{ policyToken: string }" }
+        "4XX": { description: Error envelope }
+  /api/v1/codes/redeem:
+    post:
+      tags: [Public]
+      summary: Redeem an access code
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code, context]
+              properties:
+                code: { type: string }
+                context: { $ref: "#/components/schemas/PublicContext" }
+                device: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: Authorization token, session ID, expiry, policy token and effective entitlements }
+        "4XX": { description: Error envelope }
+  /api/v1/sessions/verify:
+    post:
+      tags: [Public]
+      summary: Verify a session
+      responses:
+        "200": { description: Verification result }
+  /api/v1/sessions/refresh:
+    post:
+      tags: [Public]
+      summary: Refresh a session and authorization token
+      responses:
+        "200": { description: Refreshed token and session }
+  /api/v1/sessions/revoke:
+    post:
+      tags: [Public]
+      summary: Revoke the current session
+      responses:
+        "200": { description: Revoked }
+  /api/v1/devices/register:
+    post:
+      tags: [Public]
+      summary: Register an installation (optionally with a P-256 public key)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [context]
+              properties:
+                context: { $ref: "#/components/schemas/PublicContext" }
+                platform: { type: string }
+                osVersion: { type: string }
+                publicKey: { type: string, description: Base64 P-256 public key in SPKI DER (preferred) or x9.63 form. }
+      responses:
+        "200": { description: Device registration result }
+  /api/v1/devices/challenge:
+    post:
+      tags: [Device proof of possession]
+      summary: Request a single-use proof-of-possession challenge
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [context]
+              properties:
+                context: { $ref: "#/components/schemas/PublicContext" }
+                purpose: { type: string, enum: [proof_of_possession, sensitive_operation, session_binding], default: proof_of_possession }
+      responses:
+        "201": { description: "{ challengeId, nonce, purpose, expiresAt, algorithm: ES256, signingInputTemplate }" }
+        "409": { description: device_key_missing }
+  /api/v1/devices/verify:
+    post:
+      tags: [Device proof of possession]
+      summary: Verify a challenge signature and receive a short-lived proof token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [context, challengeId, signature]
+              properties:
+                context: { $ref: "#/components/schemas/PublicContext" }
+                challengeId: { type: string }
+                signature: { type: string, description: Base64 ECDSA P-256 signature (DER, or 64-byte raw) over the signingInputTemplate string. }
+      responses:
+        "200": { description: "{ verified, challengeId, deviceId, trustState, verifiedAt, proofToken, expiresAt }" }
+        "409": { description: challenge_replayed }
+        "410": { description: challenge_expired }
+  /api/v1/snapshot:
+    get:
+      tags: [Public]
+      summary: Consolidated signed application snapshot
+      parameters:
+        - $ref: "#/components/parameters/applicationId"
+        - $ref: "#/components/parameters/environment"
+        - $ref: "#/components/parameters/installationId"
+        - { name: platform, in: query, schema: { type: string } }
+        - { name: appVersion, in: query, schema: { type: string } }
+        - { name: buildNumber, in: query, schema: { type: string } }
+        - { name: channel, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: Signed snapshot. The authorized section is included only with a valid Authorization bearer token.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SnapshotResponse" }
+        "4XX": { description: Error envelope }
+  /api/v1/features:
+    get:
+      tags: [Public]
+      summary: Evaluated feature flag values
+      description: Returns the "features" section of the signed snapshot plus a snapshot token for verification.
+      parameters:
+        - $ref: "#/components/parameters/applicationId"
+        - $ref: "#/components/parameters/environment"
+        - $ref: "#/components/parameters/installationId"
+      responses:
+        "200": { description: "{ features, authorized, snapshotToken, snapshotRevision, issuedAt, expiresAt }" }
+  /api/v1/configuration:
+    get:
+      tags: [Public]
+      summary: Effective remote configuration values
+      parameters:
+        - $ref: "#/components/parameters/applicationId"
+        - $ref: "#/components/parameters/environment"
+        - $ref: "#/components/parameters/installationId"
+      responses:
+        "200": { description: "{ configuration, authorized, snapshotToken, snapshotRevision, issuedAt, expiresAt }" }
+  /api/v1/releases/current:
+    get:
+      tags: [Public]
+      summary: Resolved release channel
+      parameters:
+        - $ref: "#/components/parameters/applicationId"
+        - $ref: "#/components/parameters/environment"
+        - $ref: "#/components/parameters/installationId"
+        - { name: channel, in: query, schema: { type: string } }
+      responses:
+        "200": { description: "{ release, authorized, snapshotToken, ... }" }
+  /api/v1/updates:
+    get:
+      tags: [Public]
+      summary: Evaluated update requirement
+      parameters:
+        - $ref: "#/components/parameters/applicationId"
+        - $ref: "#/components/parameters/environment"
+        - $ref: "#/components/parameters/installationId"
+      responses:
+        "200": { description: "{ update, authorized, snapshotToken, ... }" }
+  /api/v1/announcements:
+    get:
+      tags: [Public]
+      summary: Active announcements
+      parameters:
+        - $ref: "#/components/parameters/applicationId"
+        - $ref: "#/components/parameters/environment"
+        - $ref: "#/components/parameters/installationId"
+      responses:
+        "200": { description: "{ announcements, authorized, snapshotToken, ... }" }
+  /api/v1/access-requests:
+    post:
+      tags: [Access requests]
+      summary: Submit an access request without a code
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AccessRequestCreate" }
+      responses:
+        "201": { description: "{ requestId, status, requestToken, createdAt, message } — requestToken is shown once." }
+        "423": { description: access_requests_suspended or maintenance }
+  /api/v1/access-requests/{id}:
+    get:
+      tags: [Access requests]
+      summary: Get the status of your own request
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - $ref: "#/components/parameters/requestToken"
+        - $ref: "#/components/parameters/applicationId"
+        - $ref: "#/components/parameters/environment"
+        - $ref: "#/components/parameters/installationId"
+      responses:
+        "200": { description: "{ requestId, status, message, approvalExpiresAt, createdAt }" }
+        "404": { description: Requests owned by other installations are not found. }
+    delete:
+      tags: [Access requests]
+      summary: Cancel your own pending request
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - $ref: "#/components/parameters/requestToken"
+        - $ref: "#/components/parameters/applicationId"
+        - $ref: "#/components/parameters/environment"
+        - $ref: "#/components/parameters/installationId"
+      responses:
+        "200": { description: "{ requestId, status }" }
+  /api/v1/access-requests/{id}/claim:
+    post:
+      tags: [Access requests]
+      summary: Claim an approved request and receive a session without entering a code
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - $ref: "#/components/parameters/requestToken"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [context]
+              properties:
+                context: { $ref: "#/components/schemas/PublicContext" }
+      responses:
+        "200": { description: "{ authorizationToken, authorizationId, sessionId, expiresAt, policyToken, status }" }
+        "409": { description: Request not approved, expired or already claimed. }
+  /api/v1/admin/apps/{applicationId}/{resource}:
+    parameters:
+      - { name: applicationId, in: path, required: true, schema: { type: string } }
+      - $ref: "#/components/parameters/csrf"
+    get:
+      tags: [Admin - application scoped]
+      summary: Generic app-scoped read dispatcher
+      description: >-
+        Resources include overview, profiles, profile-assignments, groups, capabilities, capability-grants,
+        code-templates, code-campaigns, codes/export, access-requests, maintenance, announcements, schedules,
+        feature-flags, configuration, releases, updates, rollouts, security, snapshot/preview and users.
+        Environment-scoped resources require the environment query parameter.
+      responses:
+        "200": { description: Resource payload }
+        "401": { description: unauthenticated }
+        "403": { description: permission_denied or csrf_failed }
+    post:
+      tags: [Admin - application scoped]
+      summary: Generic app-scoped mutation dispatcher (requires operator or higher; security resources require admin)
+      responses:
+        "200": { description: Created or updated resource }
+        "403": { description: permission_denied }
+  /api/v1/admin/system/{resource}:
+    parameters:
+      - { name: resource, in: path, required: true, schema: { type: string } }
+      - $ref: "#/components/parameters/csrf"
+    get:
+      tags: [Admin - system]
+      summary: System-level read dispatcher
+      description: >-
+        Resources include setup/onboarding, setup/checklist, setup/migrations, setup/snippet, storage/summary, vercel,
+        webhooks, webhooks/deliveries, webhooks/events, security/policy, security/events, security/keys, security/integrity,
+        security/assess, administrators, admin-sessions, applications.
+      responses:
+        "200": { description: Resource payload }
+    post:
+      tags: [Admin - system]
+      summary: System-level mutation dispatcher
+      description: >-
+        Includes setup/credentials, setup/verify-storage, setup/mark, setup/migrations, vercel/connect, vercel/oauth/start,
+        webhooks management and retries, security/policy, security/prune, security/revoke-installation, administrator
+        self-service, admin-sessions revocation and scheduler/run. Roles: viewer (read), operator (provisioning),
+        admin (infrastructure, security, emergency), owner (administrator management). Sensitive operations require
+        confirm=true in the body.
+      responses:
+        "200": { description: Resource payload }
+        "403": { description: permission_denied }
+  /api/v1/admin/vercel/callback:
+    get:
+      tags: [Admin - system]
+      summary: Vercel OAuth callback
+      description: Validates the single-use state record and stores the encrypted Vercel token server-side, then redirects to /settings/vercel.
+      parameters:
+        - { name: code, in: query, schema: { type: string } }
+        - { name: state, in: query, schema: { type: string } }
+      responses:
+        "302": { description: Redirect to the Vercel Integration page }

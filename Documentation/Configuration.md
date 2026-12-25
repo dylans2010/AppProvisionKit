@@ -47,7 +47,7 @@ Required environment variables (see `Console/.env.example`):
 | --- | --- |
 | `BLOB_READ_WRITE_TOKEN` | Vercel Blob read/write token for a **private** store. Required. |
 | `AP_ADMIN_USERNAME` | Administrator username. |
-| `AP_ADMIN_PASSWORD_HASH` | scrypt hash in `scrypt$N$r$p$saltHex$hashHex` format. Generate with `Scripts/generate-admin-password-hash.mjs`. |
+| `AP_ADMIN_PASSWORD_HASH` | scrypt hash in `scrypt$N$r$p$saltHex$hashHex` format. Generate with `Scripts/generate-admin-password-hash.mjs`. In `.env.local`, escape each `$` as `\$` (the script prints this form). Hosting dashboards take the raw value. |
 | `AP_SESSION_SECRET` | At least 32 characters. Keys administrator session ID hashes and CSRF comparisons. |
 | `AP_CODE_HASH_SECRET` | At least 32 characters. Keys the HMAC lookup index for access codes. |
 | `AP_SIGNING_PRIVATE_KEY` | P-256 private key, PKCS#8 DER base64. Server-only secret. |
@@ -60,6 +60,10 @@ Optional:
 | Variable | Description |
 | --- | --- |
 | `AP_ADDITIONAL_PUBLIC_KEYS` | JSON array `[{"keyId":"...","publicKeyBase64":"..."}]` of previous public keys still trusted during rotation. |
+| `AP_ADMIN_ROLE` | Role of the environment administrator when no stored record overrides it: `owner` (default), `admin`, `operator`, `viewer`. |
+| `AP_VERCEL_CLIENT_ID`, `AP_VERCEL_CLIENT_SECRET`, `AP_VERCEL_REDIRECT_URI` | Your own Vercel integration for OAuth. Optional; manual access-token connection works without them. |
+| `AP_TEST_BLOB_DIR` | **Local browser testing only.** When set, the console uses a file-backed Blob driver in that directory instead of Vercel Blob. Never set this in production. |
+| `AP_VERCEL_API_BASE_URL` | **Local testing only.** Overrides the Vercel API base URL so the connection flow can be tested against a fake API. Never set this in production. |
 
 Configuration is validated on every request (`readConfig()`). Missing or invalid variables produce a `ConfigurationError`: the console does not start with fake storage or placeholder credentials. Public endpoints answer `503` with `{"error":{"code":"configuration_error",...}}` (health returns a degraded body), and login returns `503`. `/api/auth/session` still returns an unauthenticated view.
 

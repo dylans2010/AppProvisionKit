@@ -1,5 +1,5 @@
-import type {
-  APEnvironment,
+import crypto from "node:crypto";
+import type { APEnvironment,
   AuditView,
   CodeView,
   DeviceView,
@@ -32,6 +32,18 @@ import {
 import { signAuthorizationToken, signPolicyToken, verifyAuthorizationToken } from "./signing";
 import { BlobStorageManager, StorageHealthManager, paginate } from "./storage";
 import { randomId } from "./crypto";
+import {
+  checkCodeDependencies,
+  ensureCodeGroupMemberships,
+  findActiveSession,
+  isMaintenanceActiveFor,
+  loadEmergencyPolicy,
+  loadMaintenancePolicies,
+  mergeEntitlements,
+  type SessionEntitlements,
+} from "./entitlements";
+import { SecurityCenter } from "./security-center";
+import { WebhookManager } from "./webhooks";
 
 export interface PublicContext {
   applicationId: string;
@@ -119,6 +131,11 @@ function parseClientAddress(request?: Request): string {
   return request.headers.get("x-real-ip") ?? "local";
 }
 
+/** Exported client address helper shared with access request throttling. */
+export function sourceLabel(request: Request): string {
+  return parseClientAddress(request);
+}
+
 export class ProvisioningService {
   readonly storage: BlobStorageManager;
   readonly config: ServerConfig;
@@ -131,6 +148,8 @@ export class ProvisioningService {
   readonly adminSessions: AdminSessionRepository;
   readonly rateLimits: RateLimitRepository;
   readonly healthManager: StorageHealthManager;
+  readonly security: SecurityCenter;
+  readonly events: WebhookManager;
   private readonly now: () => Date;
 
   constructor(storage: BlobStorageManager, config: ServerConfig, now: () => Date = () => new Date()) {
@@ -146,6 +165,36 @@ export class ProvisioningService {
     this.adminSessions = new AdminSessionRepository(storage);
     this.rateLimits = new RateLimitRepository(storage);
     this.healthManager = new StorageHealthManager(storage);
+    this.security = new SecurityCenter(storage, now);
+    this.events = new WebhookManager(storage, now);
+  }
+
+  /** Throws when maintenance policies or the emergency policy block access for this target. */
+  private async assertNotSuspended(
+    applicationId: string,
+    environment: APEnvironment,
+    options: { action: "redemption" | "access_request"; platform?: string | null; appVersion?: string; installationId: string; profileIds?: string[] }
+  ): Promise<void> {
+    const emergency = await loadEmergencyPolicy(this.storage, applicationId, environment);
+    if (options.action === "redemption" && emergency?.suspendRedemptions) {
+      throw new ApiError(423, "redemptions_suspended", "New code redemptions are temporarily suspended.");
+    }
+    if (options.action === "access_request" && emergency?.suspendAccessRequests) {
+      throw new ApiError(423, "access_requests_suspended", "New access requests are temporarily suspended.");
+    }
+    const policies = await loadMaintenancePolicies(this.storage, applicationId, environment);
+    if (policies.length === 0) return;
+    const effective = isMaintenanceActiveFor(policies, {
+      environment,
+      platform: options.platform ?? null,
+      appVersion: options.appVersion ?? "0.0.0",
+      now: this.now(),
+      profileIds: options.profileIds ?? [],
+      installationId: options.installationId,
+    });
+    if (effective.active) {
+      throw new ApiError(423, "maintenance", effective.message || "The application is in maintenance mode.");
+    }
   }
 
   async requireEnvironment(applicationId: string, environment: APEnvironment): Promise<{ app: ApplicationRecord; policy: PolicyRecord }> {
@@ -195,6 +244,23 @@ export class ProvisioningService {
       appVersion: context.appVersion,
       buildNumber: context.buildNumber,
     });
+    if (body.publicKey !== undefined && body.publicKey !== null) {
+      const publicKey = str(body.publicKey, "publicKey", 40, 400);
+      try {
+        const key = crypto.createPublicKey({ key: Buffer.from(publicKey, "base64"), format: "der", type: "spki" });
+        if (key.asymmetricKeyType !== "ec" || key.asymmetricKeyDetails?.namedCurve !== "prime256v1") {
+          throw new Error("Unsupported key type. Use an ES256 (P-256) public key in SPKI DER format, base64 encoded.");
+        }
+      } catch (error) {
+        throw new ValidationError(error instanceof Error && error.message.startsWith("Unsupported") ? error.message : "publicKey must be a base64-encoded ES256 (P-256) SPKI DER public key.");
+      }
+      await this.devices.registerPublicKey(context.applicationId, context.environment, context.installationId, publicKey);
+    }
+    await this.events.emit(
+      "device.registered",
+      { installationId: context.installationId, platform, appVersion: context.appVersion },
+      { applicationId: context.applicationId, environment: context.environment }
+    );
     return {
       deviceId: device.id,
       authorized: device.authorized,
@@ -257,9 +323,92 @@ export class ProvisioningService {
     }
 
     const found = await this.codes.findByCode(context.applicationId, context.environment, rawCode);
+    if (found?.value.rotation?.replacedByCodeId && found.value.rotation.transitionEndsAt) {
+      const endsAt = new Date(found.value.rotation.transitionEndsAt).getTime();
+      if (Number.isFinite(endsAt) && endsAt <= this.now().getTime()) {
+        await this.events.emit("code.expired", { codeId: found.value.id, reason: "rotation_transition_ended" }, { applicationId: context.applicationId, environment: context.environment });
+        throw new ApiError(403, "code_disabled", "This access code was rotated and its transition period has ended.");
+      }
+    }
     if (!found) {
+      await this.security.record({
+        type: "invalid_code_attempt",
+        severity: "low",
+        applicationId: context.applicationId,
+        environment: context.environment,
+        installationId: context.installationId,
+        message: "An access code redemption attempt used an unknown code.",
+        ip,
+      });
+      await this.events.emit("authorization.denied", { reason: "invalid_code", installationId: context.installationId }, { applicationId: context.applicationId, environment: context.environment });
       throw new ApiError(401, "invalid_code", "The access code is not valid.");
     }
+
+    // Universal codes carry an explicit scope. A code record found in this
+    // application/environment must include this application and environment.
+    if (found.value.scope) {
+      if (
+        !found.value.scope.applicationIds.includes(context.applicationId) ||
+        !found.value.scope.environments.includes(context.environment)
+      ) {
+        await this.security.record({
+          type: "invalid_application_scope",
+          severity: "medium",
+          applicationId: context.applicationId,
+          environment: context.environment,
+          installationId: context.installationId,
+          message: "An access code was presented outside its application or environment scope.",
+          ip,
+        });
+        throw new ApiError(403, "invalid_scope", "The access code is not valid for this application or environment.");
+      }
+    }
+    if (found.value.campaignId) {
+      const campaign = await this.storage
+        .readJson<{ status: string; expiresAt: string | null }>(
+          `applications/${context.applicationId}/code-campaigns/${found.value.campaignId}.json`
+        )
+        .catch(() => null);
+      if (campaign) {
+        const expired = campaign.value.expiresAt && new Date(campaign.value.expiresAt).getTime() <= this.now().getTime();
+        if (campaign.value.status === "revoked" || campaign.value.status === "disabled" || expired) {
+          throw new ApiError(403, "code_disabled", "The access code campaign is not active.");
+        }
+      }
+    }
+
+    const activeSession = await findActiveSession(this.storage, context.applicationId, context.environment, context.installationId, this.now());
+    const dependency = await checkCodeDependencies(this.storage, context.applicationId, context.environment, context.installationId, found.value, activeSession, this.now(), {
+      appVersion: context.appVersion,
+      buildNumber: context.buildNumber,
+    });
+    if (!dependency.ok) {
+      await this.security.record({
+        type: "invalid_code_attempt",
+        severity: "low",
+        applicationId: context.applicationId,
+        environment: context.environment,
+        installationId: context.installationId,
+        message: "An access code dependency was not satisfied.",
+        metadata: { dependency: dependency.failedDependency?.type ?? "unknown" },
+        ip,
+      });
+      throw new ApiError(403, "code_dependency_not_met", "This access code requires an existing authorization, capability, group, or profile.");
+    }
+    let entitlements: SessionEntitlements;
+    try {
+      entitlements = await mergeEntitlements(this.storage, context.applicationId, context.environment, context.installationId, found.value, activeSession);
+    } catch (error) {
+      if (error instanceof ConflictError) throw error;
+      throw error;
+    }
+    await this.assertNotSuspended(context.applicationId, context.environment, {
+      action: "redemption",
+      platform: "",
+      appVersion: context.appVersion,
+      installationId: context.installationId,
+      profileIds: entitlements.profileIds,
+    });
 
     const sessionId = randomId("ap_ses", 10);
     const authorizationId = randomId("ap_aut", 10);
@@ -274,6 +423,16 @@ export class ProvisioningService {
     });
 
     if (claim.outcome === "rejected") {
+      await this.security.record({
+        type: "invalid_code_attempt",
+        severity: claim.reason === "code_revoked" || claim.reason === "code_limit_reached" ? "medium" : "low",
+        applicationId: context.applicationId,
+        environment: context.environment,
+        installationId: context.installationId,
+        message: `Access code redemption rejected: ${claim.reason}.`,
+        ip,
+      });
+      await this.events.emit("authorization.denied", { reason: claim.reason, installationId: context.installationId }, { applicationId: context.applicationId, environment: context.environment });
       const statusMap: Record<string, number> = {
         invalid_code: 401,
         code_expired: 403,
@@ -337,9 +496,14 @@ export class ProvisioningService {
       buildNumber: context.buildNumber,
       bundleIdentifier: context.bundleIdentifier,
       accountId: context.accountId,
+      capabilityGrants: entitlements.capabilityGrants,
+      capabilityDenies: entitlements.capabilityDenies,
+      profileIds: entitlements.profileIds,
+      groupIds: entitlements.groupIds,
     };
 
     await this.sessions.create(session);
+    await ensureCodeGroupMemberships(this.storage, context.applicationId, context.environment, context.installationId, entitlements.groupIds, now, "code");
     await this.devices.markAuthorized(context.applicationId, context.environment, context.installationId, code.id);
     await this.audit.safeRecord({
       actor: `installation:${context.installationId}`,
@@ -350,6 +514,21 @@ export class ProvisioningService {
       targetId: code.id,
       details: { sessionId: session.id, appVersion: context.appVersion, buildNumber: context.buildNumber },
     });
+    await this.events.emit(
+      "code.redeemed",
+      { codeId: code.id, installationId: context.installationId, campaignId: code.campaignId ?? null, upgrade: Boolean(activeSession) },
+      { applicationId: context.applicationId, environment: context.environment }
+    );
+    await this.events.emit(
+      "authorization.granted",
+      { authorizationId: session.authorizationId, sessionId: session.id, installationId: context.installationId, profileIds: session.profileIds ?? [] },
+      { applicationId: context.applicationId, environment: context.environment }
+    );
+    await this.events.emit(
+      "session.created",
+      { sessionId: session.id, installationId: context.installationId, expiresAt: session.expiresAt },
+      { applicationId: context.applicationId, environment: context.environment }
+    );
 
     const token = signAuthorizationToken(session, this.config, { now });
     return {
@@ -444,6 +623,24 @@ export class ProvisioningService {
     if (effectivePolicy.mode === "emergency_lockdown") {
       return this.sessionStatusPayload("locked_down", { message: effectivePolicy.maintenanceMessage || "Access is temporarily locked down.", now });
     }
+    const emergencyPolicy = await loadEmergencyPolicy(this.storage, session.applicationId, session.environment);
+    if (emergencyPolicy?.revocationCutoffAt && new Date(session.issuedAt).getTime() < new Date(emergencyPolicy.revocationCutoffAt).getTime()) {
+      return this.sessionStatusPayload("revoked", { message: "The authorization was revoked by an emergency policy.", session, now });
+    }
+    const maintenancePolicies = await loadMaintenancePolicies(this.storage, session.applicationId, session.environment);
+    if (maintenancePolicies.length > 0) {
+      const maintenance = isMaintenanceActiveFor(maintenancePolicies, {
+        environment: session.environment,
+        platform: device?.platform ?? null,
+        appVersion: context?.appVersion ?? session.appVersion,
+        now,
+        profileIds: session.profileIds ?? [],
+        installationId: session.installationId,
+      });
+      if (maintenance.active) {
+        return this.sessionStatusPayload("maintenance", { message: maintenance.message || "The application is in maintenance mode.", now });
+      }
+    }
     if (session.codeId) {
       let code: CodeRecord | null = null;
       try {
@@ -523,6 +720,24 @@ export class ProvisioningService {
     if (effectivePolicy.mode === "emergency_lockdown") {
       return this.sessionStatusPayload("locked_down", { message: effectivePolicy.maintenanceMessage || "Access is temporarily locked down.", now });
     }
+    const emergencyPolicy = await loadEmergencyPolicy(this.storage, session.applicationId, session.environment);
+    if (emergencyPolicy?.revocationCutoffAt && new Date(session.issuedAt).getTime() < new Date(emergencyPolicy.revocationCutoffAt).getTime()) {
+      return this.sessionStatusPayload("revoked", { message: "The authorization was revoked by an emergency policy.", session, now });
+    }
+    const maintenancePolicies = await loadMaintenancePolicies(this.storage, session.applicationId, session.environment);
+    if (maintenancePolicies.length > 0) {
+      const maintenance = isMaintenanceActiveFor(maintenancePolicies, {
+        environment: session.environment,
+        platform: device?.platform ?? null,
+        appVersion: context?.appVersion ?? session.appVersion,
+        now,
+        profileIds: session.profileIds ?? [],
+        installationId: session.installationId,
+      });
+      if (maintenance.active) {
+        return this.sessionStatusPayload("maintenance", { message: maintenance.message || "The application is in maintenance mode.", now });
+      }
+    }
     if (session.codeId) {
       let code: CodeRecord | null = null;
       try {
@@ -582,6 +797,7 @@ export class ProvisioningService {
         targetType: "session",
         targetId: session.id,
       });
+      await this.events.emit("session.revoked", { sessionId: session.id, reason: "client_revoked" }, { applicationId: claims.applicationID, environment: claims.environment });
     }
     return { revoked: true, sessionId: claims.sessionID };
   }
@@ -640,6 +856,11 @@ export class ProvisioningService {
         targetId: record.id,
         details: { source: "custom", label: record.label },
       });
+      await this.events.emit(
+        "code.created",
+        { codeId: record.id, source: "custom", campaignId: record.campaignId ?? null, templateId: record.templateId ?? null },
+        { applicationId, environment }
+      );
       return { codes: [toCodeView(record)], plaintexts: [plaintext], notices: [] };
     }
     if (mode === "generate") {
@@ -660,6 +881,11 @@ export class ProvisioningService {
         targetId: null,
         details: { count: records.length, label: metadata.label },
       });
+      await this.events.emit(
+        "code.created",
+        { count: records.length, campaignId: metadata.campaignId, templateId: metadata.templateId, label: metadata.label },
+        { applicationId, environment }
+      );
       const notices = ["Plaintext codes are shown only once. Store them now; the server keeps only secure digests."];
       if (metadata.maxRedemptions !== null) {
         notices.push("Redemption limits are enforced with conditional writes on the code record. A successful redemption claim is not rolled back if session creation then fails, so limits fail closed.");
@@ -706,6 +932,16 @@ export class ProvisioningService {
       targetId: codeId,
       details: { invalidateSessions, revokedSessions },
     });
+    if (!alreadyRevoked) {
+      await this.events.emit(
+        "code.revoked",
+        { codeId, invalidateSessions, revokedSessions },
+        { applicationId, environment }
+      );
+      if (invalidateSessions) {
+        await this.events.emit("authorization.revoked", { reason: "code_revoked", codeId, revokedSessions }, { applicationId, environment });
+      }
+    }
     return { code: toCodeView(record), revokedSessions, alreadyRevoked };
   }
 
@@ -737,6 +973,11 @@ export class ProvisioningService {
       targetId: environment,
       details: { revision: updated.revision, authorizationGeneration: updated.authorizationGeneration, mode: updated.mode, invalidateAllSessions },
     });
+    await this.events.emit(
+      "policy.updated",
+      { revision: updated.revision, authorizationGeneration: updated.authorizationGeneration, mode: updated.mode, invalidateAllSessions },
+      { applicationId, environment }
+    );
     return { policy: this.policies.toView(updated), revokedSessions };
   }
 
@@ -775,6 +1016,8 @@ export class ProvisioningService {
       targetId: installationId,
       details: { revokedSessions },
     });
+    await this.events.emit("device.revoked", { installationId, revokedSessions }, { applicationId, environment });
+    await this.events.emit("authorization.revoked", { reason: "device_revoked", installationId, revokedSessions }, { applicationId, environment });
     return { device: toDeviceView(device), revokedSessions };
   }
 
@@ -811,6 +1054,8 @@ export class ProvisioningService {
       targetId: sessionId,
       details: {},
     });
+    await this.events.emit("session.revoked", { sessionId }, { applicationId, environment });
+    await this.events.emit("authorization.revoked", { reason: "admin_revoked", sessionId }, { applicationId, environment });
     return toSessionView(session);
   }
 

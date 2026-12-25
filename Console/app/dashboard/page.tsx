@@ -19,6 +19,22 @@ function OverviewContent() {
   const [overview, setOverview] = useState<OverviewStats | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [onboardingIncomplete, setOnboardingIncomplete] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const view = await request<{ completed: boolean }>("/api/v1/admin/system/setup/onboarding");
+        if (!cancelled) setOnboardingIncomplete(view.completed === false);
+      } catch {
+        // Onboarding status is optional.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [request]);
 
   const load = useCallback(async () => {
     if (!selectedApplicationId) return;
@@ -72,6 +88,15 @@ function OverviewContent() {
           </button>
         </div>
       </div>
+
+      {onboardingIncomplete ? (
+        <div className="banner banner-info" role="note">
+          <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+            <span>Your AppProvisionKit infrastructure setup is not complete yet: connect your own Vercel account, private Blob store, credentials and first application.</span>
+            <Link href="/onboarding" className="btn btn-sm btn-primary">Continue setup</Link>
+          </div>
+        </div>
+      ) : null}
 
       {error ? <ErrorNotice message={error} onRetry={() => void load()} /> : null}
 

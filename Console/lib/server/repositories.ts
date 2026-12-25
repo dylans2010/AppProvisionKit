@@ -450,6 +450,16 @@ export function toCodeView(record: CodeRecord, now: Date = new Date()): CodeView
     revokedAt: record.revokedAt,
     revokedBy: record.revokedBy,
     disabledAt: record.disabledAt,
+    profileIds: record.profileIds ?? [],
+    capabilityGrants: record.capabilityGrants ?? [],
+    capabilityDenies: record.capabilityDenies ?? [],
+    groupIds: record.groupIds ?? [],
+    templateId: record.templateId ?? null,
+    campaignId: record.campaignId ?? null,
+    scope: record.scope ?? null,
+    dependencies: record.dependencies ?? [],
+    upgradePolicy: record.upgradePolicy ?? null,
+    rotation: record.rotation ?? null,
   };
 }
 
@@ -461,6 +471,81 @@ export interface CodeCreateMetadata {
   maxRedemptions: number | null;
   deviceBindingRequired: boolean | null;
   authorizationDurationSeconds: number | null;
+  profileIds: string[];
+  capabilityGrants: string[];
+  capabilityDenies: string[];
+  groupIds: string[];
+  templateId: string | null;
+  campaignId: string | null;
+  scope: { applicationIds: string[]; environments: APEnvironment[] } | null;
+  dependencies: { type: string; targetId?: string | null }[];
+  upgradePolicy: { mode: "additive" | "replace" | "reject"; replaceProfileIds?: string[] } | null;
+}
+
+function optionalIdentifierArray(value: unknown, label: string, maxItems = 100, maxLength = 128): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.length > maxItems) {
+    throw new ValidationError(`${label} must be an array of at most ${maxItems} identifiers.`);
+  }
+  const result: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string" || item.trim().length === 0 || item.trim().length > maxLength) {
+      throw new ValidationError(`Each entry in ${label} must be a non-empty string of at most ${maxLength} characters.`);
+    }
+    if (!/^[A-Za-z0-9_.:-]+$/.test(item.trim())) {
+      throw new ValidationError(`Each entry in ${label} must use letters, digits, dots, underscores, colons or hyphens.`);
+    }
+    result.push(item.trim());
+  }
+  return Array.from(new Set(result));
+}
+
+function parseCodeDependencies(value: unknown) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.length > 20) throw new ValidationError("dependencies must be an array of at most 20 entries.");
+  const allowed = new Set(["existing_authorization", "existing_capability", "existing_group", "existing_profile"]);
+  const result: { type: string; targetId?: string | null }[] = [];
+  for (const entry of value) {
+    const record = requireRecord(entry, "Code dependency");
+    if (typeof record.type !== "string" || !allowed.has(record.type)) {
+      throw new ValidationError("Unsupported code dependency type.");
+    }
+    const targetId = optionalString(record.targetId, "dependency targetId", 128);
+    if (record.type !== "existing_authorization" && !targetId) {
+      throw new ValidationError("This dependency requires a targetId.");
+    }
+    result.push({ type: record.type, targetId });
+  }
+  return result;
+}
+
+function parseCodeUpgradePolicy(value: unknown): { mode: "additive" | "replace" | "reject"; replaceProfileIds?: string[] } | null {
+  if (value === undefined || value === null) return null;
+  const record = requireRecord(value, "Code upgrade policy");
+  if (record.mode !== "additive" && record.mode !== "replace" && record.mode !== "reject") {
+    throw new ValidationError("upgradePolicy.mode must be additive, replace, or reject.");
+  }
+  const policy: { mode: "additive" | "replace" | "reject"; replaceProfileIds?: string[] } = { mode: record.mode };
+  if (record.replaceProfileIds !== undefined) {
+    policy.replaceProfileIds = optionalIdentifierArray(record.replaceProfileIds, "replaceProfileIds");
+  }
+  return policy;
+}
+
+function parseCodeScope(value: unknown): { applicationIds: string[]; environments: APEnvironment[] } | null {
+  if (value === undefined || value === null) return null;
+  const record = requireRecord(value, "Code scope");
+  const applicationIds = optionalIdentifierArray(record.applicationIds, "scope.applicationIds", 50);
+  if (applicationIds.length === 0) throw new ValidationError("scope.applicationIds must contain at least one application identifier.");
+  if (!Array.isArray(record.environments) || record.environments.length === 0) {
+    throw new ValidationError("scope.environments must be a non-empty array.");
+  }
+  const environments: APEnvironment[] = [];
+  for (const item of record.environments) {
+    if (!isEnvironment(item)) throw new ValidationError("Unknown environment in scope.environments.");
+    if (!environments.includes(item)) environments.push(item);
+  }
+  return { applicationIds, environments };
 }
 
 export function parseCodeCreateOptions(input: unknown): CodeCreateMetadata {
@@ -474,6 +559,15 @@ export function parseCodeCreateOptions(input: unknown): CodeCreateMetadata {
     maxRedemptions: optionalPositiveInteger(options.maxRedemptions, "maxRedemptions", 1, 1_000_000),
     deviceBindingRequired: optionalBoolean(options.deviceBindingRequired, "deviceBindingRequired"),
     authorizationDurationSeconds: optionalPositiveInteger(options.authorizationDurationSeconds, "authorizationDurationSeconds", 60, 315_360_000),
+    profileIds: optionalIdentifierArray(options.profileIds, "profileIds"),
+    capabilityGrants: optionalIdentifierArray(options.capabilityGrants, "capabilityGrants", 100, 128),
+    capabilityDenies: optionalIdentifierArray(options.capabilityDenies, "capabilityDenies", 100, 128),
+    groupIds: optionalIdentifierArray(options.groupIds, "groupIds"),
+    templateId: optionalString(options.templateId, "templateId", 128),
+    campaignId: optionalString(options.campaignId, "campaignId", 128),
+    scope: parseCodeScope(options.scope),
+    dependencies: parseCodeDependencies(options.dependencies),
+    upgradePolicy: parseCodeUpgradePolicy(options.upgradePolicy),
   };
   if (metadata.activationAt && metadata.expiresAt && new Date(metadata.expiresAt).getTime() <= new Date(metadata.activationAt).getTime()) {
     throw new ValidationError("expiresAt must be after activationAt.");
@@ -536,6 +630,16 @@ export class AccessCodeRepository {
       disabledAt: null,
       digest,
       idempotency: {},
+      profileIds: metadata.profileIds,
+      capabilityGrants: metadata.capabilityGrants,
+      capabilityDenies: metadata.capabilityDenies,
+      groupIds: metadata.groupIds,
+      templateId: metadata.templateId,
+      campaignId: metadata.campaignId,
+      scope: metadata.scope,
+      dependencies: metadata.dependencies,
+      upgradePolicy: metadata.upgradePolicy,
+      rotation: null,
     };
   }
 
@@ -957,6 +1061,9 @@ export class DeviceRepository {
           revoked: false,
           revokedAt: null,
           codeId,
+          publicKey: null,
+          keyRegisteredAt: null,
+          trustState: "unverified",
         };
       }
       return {
@@ -983,6 +1090,52 @@ export class DeviceRepository {
         buildNumber: facts?.buildNumber ?? current.buildNumber,
         lastSeenAt: now,
       };
+    });
+  }
+
+  /** Stores the installation's proof-of-possession public key (uncompressed P-256, 65 bytes, base64). */
+  async registerPublicKey(applicationId: string, environment: APEnvironment, installationId: string, publicKeyBase64: string): Promise<DeviceRecord> {
+    const path = this.path(applicationId, environment, installationId);
+    const result = await this.storage.updateJson<DeviceRecord>(path, (current, now) => {
+      if (!current) {
+        return {
+          schemaVersion: 1,
+          id: installationId,
+          applicationId,
+          environment,
+          installationId,
+          platform: "unknown",
+          osVersion: "unknown",
+          appVersion: "unknown",
+          buildNumber: "unknown",
+          registeredAt: now,
+          lastSeenAt: now,
+          authorized: false,
+          authorizedAt: null,
+          revoked: false,
+          revokedAt: null,
+          codeId: null,
+          publicKey: publicKeyBase64,
+          keyRegisteredAt: now,
+          trustState: "unverified",
+        };
+      }
+      return {
+        ...current,
+        publicKey: publicKeyBase64,
+        keyRegisteredAt: current.keyRegisteredAt ?? now,
+        lastSeenAt: now,
+      };
+    });
+    if (!result) throw new StorageFailureError("Device key registration did not complete.");
+    return result.value;
+  }
+
+  async setTrustState(applicationId: string, environment: APEnvironment, installationId: string, trustState: "unverified" | "pos_verified" | "invalid"): Promise<void> {
+    const path = this.path(applicationId, environment, installationId);
+    await this.storage.updateJson<DeviceRecord>(path, (current, now) => {
+      if (!current) return null;
+      return { ...current, trustState, lastSeenAt: now };
     });
   }
 
@@ -1216,6 +1369,17 @@ export class AdminSessionRepository {
 
   async delete(sessionId: string): Promise<void> {
     await this.storage.delete(this.path(sessionId));
+  }
+
+  /** Lists stored sessions for the administrative session view. Session IDs are never returned; only their SHA-256 keys. */
+  async list(): Promise<{ key: string; record: AdminSessionRecord }[]> {
+    const records = await this.storage.listJson<AdminSessionRecord>("system/admin-sessions/");
+    return records.map((entry) => ({ key: entry.pathname.split("/").pop()!.replace(/\.json$/, ""), record: entry.value }));
+  }
+
+  async deleteByKey(key: string): Promise<void> {
+    if (!/^[a-f0-9]{64}$/.test(key)) throw new Error("Invalid session key.");
+    await this.storage.delete(`system/admin-sessions/${key}.json`);
   }
 }
 

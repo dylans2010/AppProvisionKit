@@ -27,7 +27,7 @@ Symptom: Settings shows **Unreachable** or `storage_unavailable` errors.
 ## "Invalid username or password" despite correct credentials
 
 - The username is compared exactly (trimmed) with `AP_ADMIN_USERNAME`.
-- Regenerate the hash with `Scripts/generate-admin-password-hash.mjs` and replace the whole `AP_ADMIN_PASSWORD_HASH` value. Quote it if your env loader treats `$` specially. In `.env.local`, wrap values containing `$` in single quotes to prevent variable expansion, or use the Vercel dashboard which stores literal values.
+- Regenerate the hash with `Scripts/generate-admin-password-hash.mjs` and replace the whole `AP_ADMIN_PASSWORD_HASH` value. Next.js expands `$name` references in `.env.local`, so escape each `$` with a backslash: `AP_ADMIN_PASSWORD_HASH="scrypt\$16384\$8\$1\$<salt>\$<hash>"`. Single quotes do not prevent expansion. The generator script prints the escaped line. In a hosting dashboard, paste the raw unescaped hash instead.
 - After ten failures from the same IP, sign-in is blocked for up to ten minutes (`rate_limited`). Restart does not clear it because the counter is in Blob. Wait for the window to pass or use another IP for testing.
 
 ## "The request could not be verified" (403 csrf_failed)

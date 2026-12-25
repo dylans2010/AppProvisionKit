@@ -6,26 +6,109 @@ import { useEffect, useState, type ReactNode } from "react";
 import { ENVIRONMENTS, type APEnvironment } from "@/types/contracts";
 import { useConsole } from "./Providers";
 
-const NAV_ITEMS: { href: string; label: string; icon: string }[] = [
-  { href: "/dashboard", label: "Overview", icon: "▦" },
-  { href: "/applications", label: "Applications", icon: "◈" },
-  { href: "/codes", label: "Access Codes", icon: "⌘" },
-  { href: "/devices", label: "Devices", icon: "▣" },
-  { href: "/sessions", label: "Sessions", icon: "◷" },
-  { href: "/policies", label: "Policies", icon: "⚙" },
-  { href: "/activity", label: "Activity", icon: "≡" },
-  { href: "/settings", label: "Settings", icon: "⚑" },
+interface NavItem {
+  href: string;
+  label: string;
+  icon: string;
+  exact?: boolean;
+}
+
+const NAV_SECTIONS: { label: string; items: NavItem[] }[] = [
+  {
+    label: "Overview",
+    items: [
+      { href: "/dashboard", label: "Dashboard", icon: "▦" },
+      { href: "/applications", label: "Applications", icon: "◈" },
+      { href: "/system-health", label: "System Health", icon: "❤" },
+    ],
+  },
+  {
+    label: "Provisioning",
+    items: [
+      { href: "/codes", label: "Access Codes", icon: "⌘" },
+      { href: "/code-templates", label: "Code Templates", icon: "⌗" },
+      { href: "/code-campaigns", label: "Code Campaigns", icon: "◫" },
+      { href: "/profiles", label: "Provisioning Profiles", icon: "◉" },
+      { href: "/groups", label: "Access Groups", icon: "◎" },
+      { href: "/capabilities", label: "Capabilities", icon: "✦" },
+      { href: "/access-requests", label: "Access Requests", icon: "✉" },
+      { href: "/devices", label: "Devices", icon: "▣" },
+      { href: "/sessions", label: "Sessions", icon: "◷" },
+    ],
+  },
+  {
+    label: "Application Control",
+    items: [
+      { href: "/feature-flags", label: "Feature Flags", icon: "⚑" },
+      { href: "/remote-configuration", label: "Remote Configuration", icon: "⌥" },
+      { href: "/release-channels", label: "Release Channels", icon: "⇪" },
+      { href: "/update-policies", label: "Update Policies", icon: "↥" },
+      { href: "/rollouts", label: "Rollouts", icon: "◐" },
+      { href: "/maintenance", label: "Maintenance", icon: "⚠" },
+      { href: "/announcements", label: "Announcements", icon: "✦" },
+      { href: "/scheduled-operations", label: "Scheduled Operations", icon: "◔" },
+      { href: "/policies", label: "Access Policy", icon: "⚙" },
+    ],
+  },
+  {
+    label: "Security",
+    items: [
+      { href: "/security-center", label: "Security Center", icon: "⛨" },
+      { href: "/activity", label: "Audit Logs", icon: "≡" },
+      { href: "/security-policies", label: "Security Policies", icon: "§" },
+      { href: "/signing-keys", label: "Signing Keys", icon: "✎" },
+      { href: "/admin-sessions", label: "Administrative Sessions", icon: "◫" },
+    ],
+  },
+  {
+    label: "Developer Infrastructure",
+    items: [
+      { href: "/webhooks", label: "Webhooks", icon: "⇄" },
+      { href: "/api-credentials", label: "API Credentials", icon: "⚿" },
+      { href: "/sdk-integration", label: "SDK Integration", icon: "◇" },
+      { href: "/api-documentation", label: "API Documentation", icon: "▤" },
+      { href: "/storage-management", label: "Storage Management", icon: "▥" },
+      { href: "/settings/vercel", label: "Vercel Integration", icon: "▲" },
+      { href: "/settings", label: "Settings", icon: "⚑" },
+    ],
+  },
 ];
 
 const TITLES: Record<string, string> = {
-  "/dashboard": "Overview",
+  "/dashboard": "Dashboard",
   "/applications": "Applications",
+  "/system-health": "System Health",
   "/codes": "Access Codes",
+  "/code-templates": "Code Templates",
+  "/code-campaigns": "Code Campaigns",
+  "/profiles": "Provisioning Profiles",
+  "/groups": "Access Groups",
+  "/capabilities": "Capabilities",
+  "/access-requests": "Access Requests",
   "/devices": "Devices",
   "/sessions": "Sessions",
-  "/policies": "Policies",
-  "/activity": "Activity",
+  "/feature-flags": "Feature Flags",
+  "/remote-configuration": "Remote Configuration",
+  "/release-channels": "Release Channels",
+  "/update-policies": "Update Policies",
+  "/rollouts": "Rollouts",
+  "/maintenance": "Maintenance",
+  "/announcements": "Announcements",
+  "/scheduled-operations": "Scheduled Operations",
+  "/policies": "Access Policy",
+  "/security-center": "Security Center",
+  "/activity": "Audit Logs",
+  "/security-policies": "Security Policies",
+  "/signing-keys": "Signing Keys",
+  "/admin-sessions": "Administrative Sessions",
+  "/webhooks": "Webhooks",
+  "/api-credentials": "API Credentials",
+  "/sdk-integration": "SDK Integration",
+  "/api-documentation": "API Documentation",
+  "/storage-management": "Storage Management",
   "/settings": "Settings",
+  "/settings/vercel": "Vercel Integration",
+  "/onboarding": "Onboarding",
 };
 
 export function AppShell({ children }: { children: ReactNode }) {
@@ -79,7 +162,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     router.push(query ? `/codes?q=${encodeURIComponent(query)}` : "/codes");
   };
 
-  const title = TITLES[pathname] ?? "Console";
+  const title = TITLES[pathname] ?? (pathname.startsWith("/settings/") ? "Settings" : "Console");
 
   return (
     <div className="shell">
@@ -124,26 +207,33 @@ export function AppShell({ children }: { children: ReactNode }) {
           </div>
         </div>
 
-        <div>
-          <div className="sidebar-section-label">Manage</div>
-          <nav className="nav" aria-label="Main">
-            {NAV_ITEMS.map((item) => (
-              <Link
-                key={item.href}
-                href={item.href}
-                className="nav-link"
-                aria-current={pathname === item.href ? "page" : undefined}
-                onClick={() => setSidebarOpen(false)}
-              >
-                <span className="nav-icon" aria-hidden="true">{item.icon}</span>
-                {item.label}
-              </Link>
-            ))}
-          </nav>
-        </div>
+        <nav className="nav" aria-label="Main" style={{ gap: 0 }}>
+          {NAV_SECTIONS.map((section) => (
+            <div key={section.label} style={{ marginBottom: 10 }}>
+              <div className="sidebar-section-label">{section.label}</div>
+              {section.items.map((item) => {
+                const active = item.href === "/settings" ? pathname === "/settings" : pathname === item.href;
+                return (
+                  <Link
+                    key={item.href}
+                    href={item.href}
+                    className="nav-link"
+                    aria-current={active ? "page" : undefined}
+                    onClick={() => setSidebarOpen(false)}
+                  >
+                    <span className="nav-icon" aria-hidden="true">{item.icon}</span>
+                    {item.label}
+                  </Link>
+                );
+              })}
+            </div>
+          ))}
+        </nav>
 
         <div className="sidebar-footer">
-          <div className="sidebar-user">Signed in as {session.username}</div>
+          <div className="sidebar-user">
+            Signed in as {session.username} <span className="cell-muted">· {session.role ?? "viewer"}{session.mfaEnabled ? " · MFA" : ""}</span>
+          </div>
           <div className="row" style={{ justifyContent: "space-between" }}>
             <button type="button" className="btn btn-sm btn-ghost" style={{ color: "var(--text-sidebar)" }} onClick={toggleTheme}>
               {theme === "dark" ? "☀ Light mode" : "☾ Dark mode"}

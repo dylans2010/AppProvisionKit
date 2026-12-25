@@ -267,6 +267,20 @@ public struct APTokenVerifier: Sendable {
         return (header, payloadData, signatureData, signingInput)
     }
 
+    /// Verifies the ES256 signature of a signed payload with any token type and
+    /// returns the decoded payload plus header. Callers validate type,
+    /// application, environment, and time claims.
+    public func verifySignedPayload<T: Decodable>(_ raw: String, as type: T.Type) throws -> (header: APTokenHeader, payload: T) {
+        let (header, payloadData, _, _) = try decodeSegments(raw)
+        let payload: T
+        do {
+            payload = try APJSON.decoder.decode(T.self, from: payloadData)
+        } catch {
+            throw APSecurityError.tokenMalformed
+        }
+        return (header, payload)
+    }
+
     /// Verifies an authorization token and validates its time and binding claims.
     public func verifyAuthorizationToken(
         _ raw: String,

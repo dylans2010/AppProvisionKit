@@ -79,6 +79,23 @@ export interface CodeRecord {
   disabledAt: string | null;
   digest: CodeDigest;
   idempotency: Record<string, IdempotencyEntry>;
+  // Extended provisioning metadata (optional for backward compatibility).
+  profileIds?: string[];
+  capabilityGrants?: string[];
+  capabilityDenies?: string[];
+  groupIds?: string[];
+  templateId?: string | null;
+  campaignId?: string | null;
+  scope?: { applicationIds: string[]; environments: APEnvironment[] } | null;
+  dependencies?: { type: string; targetId?: string | null }[];
+  upgradePolicy?: { mode: "additive" | "replace" | "reject"; replaceProfileIds?: string[] } | null;
+  rotation?: {
+    rotatedFromCodeId?: string | null;
+    replacedByCodeId?: string | null;
+    transitionEndsAt?: string | null;
+    immediate?: boolean;
+    rotatedAt?: string | null;
+  } | null;
 }
 
 export interface DeviceRecord {
@@ -98,6 +115,9 @@ export interface DeviceRecord {
   revoked: boolean;
   revokedAt: string | null;
   codeId: string | null;
+  publicKey?: string | null;
+  keyRegisteredAt?: string | null;
+  trustState?: "unverified" | "pos_verified" | "invalid";
 }
 
 export interface SessionRecord {
@@ -121,6 +141,11 @@ export interface SessionRecord {
   buildNumber: string;
   bundleIdentifier: string;
   accountId: string | null;
+  capabilityGrants?: string[];
+  capabilityDenies?: string[];
+  profileIds?: string[];
+  groupIds?: string[];
+  accessRequestId?: string | null;
 }
 
 export interface AuditRecord {
@@ -143,6 +168,9 @@ export interface AdminSessionRecord {
   csrfToken: string;
   createdAt: string;
   expiresAt: string;
+  role?: "owner" | "admin" | "operator" | "viewer";
+  mfaVerified?: boolean;
+  lastSeenAt?: string;
 }
 
 export interface RateLimitRecord {

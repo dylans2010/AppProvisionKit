@@ -95,14 +95,14 @@ export class BlobStorageManager {
    */
   async updateJson<T>(
     relative: string,
-    mutate: (current: T | null, now: string) => T | null,
+    mutate: (current: T | null, now: string) => T | null | Promise<T | null>,
     maxAttempts = 8
   ): Promise<StoredRecord<T> | null> {
     const pathname = this.path(relative);
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       const existing = await this.readJson<T>(relative);
       const now = new Date().toISOString();
-      const next = mutate(existing ? existing.value : null, now);
+      const next = await mutate(existing ? existing.value : null, now);
       if (next === null) return existing;
       try {
         const result = await this.driver.put(pathname, Buffer.from(JSON.stringify(next), "utf8"), {
@@ -115,6 +115,26 @@ export class BlobStorageManager {
         if (error instanceof PreconditionFailedError || error instanceof AlreadyExistsError) {
           continue;
         }
+        throw error;
+      }
+    }
+    throw new ConflictError("Concurrent update could not be applied after retries; try again.");
+  }
+
+  /** Unconditional write used for singleton documents that are replaced as a whole. */
+  async put<T>(relative: string, value: T): Promise<StoredRecord<T>> {
+    return this.writeJson(relative, value, { allowOverwrite: true });
+  }
+
+  /** Conditional overwrite of an existing record; throws `ConflictError` when it is missing. */
+  async putRecordIfExists<T>(relative: string, value: T): Promise<StoredRecord<T>> {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const existing = await this.readJson<T>(relative);
+      if (!existing) throw new ConflictError("The record no longer exists.", "not_found");
+      try {
+        return await this.writeJson(relative, value, { ifMatch: existing.etag });
+      } catch (error) {
+        if (error instanceof PreconditionFailedError) continue;
         throw error;
       }
     }

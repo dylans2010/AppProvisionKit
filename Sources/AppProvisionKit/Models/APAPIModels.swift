@@ -99,11 +99,38 @@ public struct APDeviceRegisterPayload: Codable, Sendable, Equatable {
     public let context: APContextPayload
     public let platform: String
     public let osVersion: String
+    /// Optional base64-encoded ES256 (P-256) public key in SPKI DER form for proof of possession.
+    public let publicKey: String?
 
-    public init(context: APContextPayload, platform: String, osVersion: String) {
+    public init(context: APContextPayload, platform: String, osVersion: String, publicKey: String? = nil) {
         self.context = context
         self.platform = platform
         self.osVersion = osVersion
+        self.publicKey = publicKey
+    }
+}
+
+/// Proof-of-possession challenge request body for `POST /api/v1/devices/challenge`.
+public struct APDeviceChallengeRequest: Codable, Sendable, Equatable {
+    public let context: APContextPayload
+    public let purpose: String
+
+    public init(context: APContextPayload, purpose: String = "proof_of_possession") {
+        self.context = context
+        self.purpose = purpose
+    }
+}
+
+/// Proof-of-possession verification body for `POST /api/v1/devices/verify`.
+public struct APDeviceChallengeVerifyRequest: Codable, Sendable, Equatable {
+    public let context: APContextPayload
+    public let challengeId: String
+    public let signature: String
+
+    public init(context: APContextPayload, challengeId: String, signature: String) {
+        self.context = context
+        self.challengeId = challengeId
+        self.signature = signature
     }
 }
 
@@ -114,6 +141,15 @@ public struct APDeviceRegisterResponse: Codable, Sendable, Equatable {
     public let revoked: Bool
     public let authorizedAt: Date?
     public let lastVerifiedAt: Date?
+}
+
+/// Request body carrying only the client context (used by access request claims).
+public struct APSessionTokenContextPayload: Codable, Sendable, Equatable {
+    public let context: APContextPayload
+
+    public init(context: APContextPayload) {
+        self.context = context
+    }
 }
 
 /// Session verify/refresh request body.

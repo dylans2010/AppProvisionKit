@@ -15,6 +15,8 @@ export async function POST(request: Request) {
     const response = NextResponse.json({
       authenticated: true,
       username: result.admin.username,
+      role: result.admin.role,
+      mfaRequired: false,
       csrfToken: result.admin.csrfToken,
       expiresAt: result.admin.expiresAt,
     });

@@ -7,6 +7,7 @@ public enum APError: Error, Sendable, Equatable, CustomStringConvertible {
     case security(APSecurityError)
     case policy(APPolicyError)
     case authorization(APAuthorizationError)
+    case snapshot(APSnapshotError)
 
     /// A short, user-safe description that never contains tokens or codes.
     public var description: String {
@@ -16,6 +17,7 @@ public enum APError: Error, Sendable, Equatable, CustomStringConvertible {
         case .security(let error): return "Security error: \(error.description)"
         case .policy(let error): return "Policy error: \(error.description)"
         case .authorization(let error): return "Authorization error: \(error.description)"
+        case .snapshot(let error): return "Snapshot error: \(error.description)"
         }
     }
 
@@ -27,6 +29,7 @@ public enum APError: Error, Sendable, Equatable, CustomStringConvertible {
         case .security(let error): return error.userFacingMessage
         case .policy(let error): return error.userFacingMessage
         case .authorization(let error): return error.userFacingMessage
+        case .snapshot(let error): return error.userFacingMessage
         }
     }
 }

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// Bounded retry configuration for idempotent and transient failures.
 public struct APRetryPolicy: Sendable, Equatable {
@@ -64,11 +67,19 @@ public enum APAPIEndpoint: Sendable, Equatable {
     case verifySession
     case refreshSession
     case revokeSession
+    case snapshot
+    case submitAccessRequest
+    case accessRequestStatus(id: String)
+    case cancelAccessRequest(id: String)
+    case claimAccessRequest(id: String)
+    case requestDeviceChallenge
+    case verifyDeviceChallenge
 
     /// HTTP method.
     public var method: String {
         switch self {
-        case .health, .policy: return "GET"
+        case .health, .policy, .snapshot, .accessRequestStatus: return "GET"
+        case .cancelAccessRequest: return "DELETE"
         default: return "POST"
         }
     }
@@ -83,7 +94,20 @@ public enum APAPIEndpoint: Sendable, Equatable {
         case .verifySession: return "/api/v1/sessions/verify"
         case .refreshSession: return "/api/v1/sessions/refresh"
         case .revokeSession: return "/api/v1/sessions/revoke"
+        case .snapshot: return "/api/v1/snapshot"
+        case .submitAccessRequest: return "/api/v1/access-requests"
+        case .accessRequestStatus(let id): return "/api/v1/access-requests/\(APAPIEndpoint.segment(id))"
+        case .cancelAccessRequest(let id): return "/api/v1/access-requests/\(APAPIEndpoint.segment(id))"
+        case .claimAccessRequest(let id): return "/api/v1/access-requests/\(APAPIEndpoint.segment(id))/claim"
+        case .requestDeviceChallenge: return "/api/v1/devices/challenge"
+        case .verifyDeviceChallenge: return "/api/v1/devices/verify"
         }
+    }
+
+    /// Encodes an identifier as a single safe path segment.
+    static func segment(_ value: String) -> String {
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
     }
 }
 
@@ -103,7 +127,9 @@ public struct APURLSessionTransport: APHTTPTransport {
             let config = URLSessionConfiguration.ephemeral
             config.timeoutIntervalForRequest = configuration.requestTimeout
             config.timeoutIntervalForResource = configuration.resourceTimeout
+            #if !canImport(FoundationNetworking)
             config.waitsForConnectivity = false
+            #endif
             config.requestCachePolicy = .reloadIgnoringLocalCacheData
             config.httpAdditionalHeaders = ["Accept-Encoding": "gzip"]
             self.session = URLSession(configuration: config)
@@ -151,7 +177,8 @@ public struct APRequestBuilder: Sendable {
         _ endpoint: APAPIEndpoint,
         queryItems: [URLQueryItem] = [],
         body: Data? = nil,
-        requestID: String = APSecureRandom.uuidString()
+        requestID: String = APSecureRandom.uuidString(),
+        headers: [String: String] = [:]
     ) throws -> URLRequest {
         guard var components = URLComponents(url: configuration.serverURL, resolvingAgainstBaseURL: false) else {
             throw APNetworkError.invalidURL
@@ -173,6 +200,9 @@ public struct APRequestBuilder: Sendable {
         request.setValue(configuration.sdkVersion, forHTTPHeaderField: "X-AP-SDK-Version")
         request.setValue(configuration.applicationID, forHTTPHeaderField: "X-AP-Application-ID")
         request.setValue(configuration.environment.rawValue, forHTTPHeaderField: "X-AP-Environment")
+        for (name, value) in headers {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
         request.httpBody = body
         return request
     }
@@ -296,14 +326,81 @@ public struct APAPIClient: Sendable {
         return try await execute(endpoint: .revokeSession, bodyData: data, queryItems: [], as: APRevokeResponse.self)
     }
 
+    /// Fetches the consolidated signed application snapshot. The optional
+    /// authorization token adds the authorization-dependent section; the
+    /// signed snapshot token is verified locally by `APSnapshotValidator`.
+    public func fetchSnapshot(context: APContextPayload, platform: String? = nil, authorizationToken: String? = nil, channel: String? = nil) async throws -> APSnapshotEnvelope {
+        var items = context.queryItems
+        if let platform, !platform.isEmpty { items.append(URLQueryItem(name: "platform", value: platform)) }
+        if let channel, !channel.isEmpty { items.append(URLQueryItem(name: "channel", value: channel)) }
+        var headers: [String: String] = [:]
+        if let authorizationToken, !authorizationToken.isEmpty {
+            headers["Authorization"] = "Bearer \(authorizationToken)"
+        }
+        return try await execute(endpoint: .snapshot, bodyData: nil, queryItems: items, headers: headers, as: APSnapshotEnvelope.self)
+    }
+
+    /// Submits an access request without an access code.
+    public func submitAccessRequest(payload: APAccessRequestPayload) async throws -> APAccessRequestReceipt {
+        let data = try APJSON.encoder.encode(payload)
+        return try await execute(endpoint: .submitAccessRequest, bodyData: data, queryItems: [], as: APAccessRequestReceipt.self)
+    }
+
+    /// Polls an access request status. The request token travels in the `x-ap-request-token` header.
+    public func accessRequestStatus(requestID: String, context: APContextPayload, requestToken: String) async throws -> APAccessRequest {
+        try await execute(
+            endpoint: .accessRequestStatus(id: requestID),
+            bodyData: nil,
+            queryItems: context.queryItems,
+            headers: ["x-ap-request-token": requestToken],
+            as: APAccessRequest.self
+        )
+    }
+
+    /// Cancels a pending access request.
+    public func cancelAccessRequest(requestID: String, context: APContextPayload, requestToken: String) async throws -> APAccessRequest {
+        try await execute(
+            endpoint: .cancelAccessRequest(id: requestID),
+            bodyData: nil,
+            queryItems: context.queryItems,
+            headers: ["x-ap-request-token": requestToken],
+            as: APAccessRequest.self
+        )
+    }
+
+    /// Claims an approved access request and returns the signed authorization session.
+    public func claimAccessRequest(requestID: String, context: APContextPayload, requestToken: String) async throws -> APAuthorizationResponse {
+        let data = try APJSON.encoder.encode(APSessionTokenContextPayload(context: context))
+        return try await execute(
+            endpoint: .claimAccessRequest(id: requestID),
+            bodyData: data,
+            queryItems: [],
+            headers: ["x-ap-request-token": requestToken],
+            as: APAuthorizationResponse.self
+        )
+    }
+
+    /// Requests a single-use proof-of-possession challenge.
+    public func requestDeviceChallenge(context: APContextPayload, purpose: String = "proof_of_possession") async throws -> APChallenge {
+        let data = try APJSON.encoder.encode(APDeviceChallengeRequest(context: context, purpose: purpose))
+        return try await execute(endpoint: .requestDeviceChallenge, bodyData: data, queryItems: [], as: APChallenge.self)
+    }
+
+    /// Submits a challenge signature for verification.
+    public func verifyDeviceChallenge(challengeID: String, signature: String, context: APContextPayload) async throws -> APChallengeResponse {
+        let data = try APJSON.encoder.encode(APDeviceChallengeVerifyRequest(context: context, challengeId: challengeID, signature: signature))
+        return try await execute(endpoint: .verifyDeviceChallenge, bodyData: data, queryItems: [], as: APChallengeResponse.self)
+    }
+
     private func execute<T: Decodable & Sendable>(
         endpoint: APAPIEndpoint,
         bodyData: Data?,
         queryItems: [URLQueryItem],
+        headers: [String: String] = [:],
         as type: T.Type
     ) async throws -> T {
         let requestID = APSecureRandom.uuidString()
-        let request = try builder.request(endpoint, queryItems: queryItems, body: bodyData, requestID: requestID)
+        let request = try builder.request(endpoint, queryItems: queryItems, body: bodyData, requestID: requestID, headers: headers)
         var lastStatus: Int?
         var attempt = 1
         while true {

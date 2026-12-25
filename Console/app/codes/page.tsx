@@ -3,7 +3,9 @@
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppShell } from "@/components/AppShell";
+import { QrCode } from "@/components/QrCode";
 import { useConsole } from "@/components/Providers";
+import { downloadText, toCsv } from "@/lib/client/console";
 import { Badge, ConfirmDialog, EmptyState, ErrorNotice, LoadingState, Modal, statusTone } from "@/components/ui";
 import { buildQuery } from "@/lib/client/api";
 import {
@@ -330,15 +332,52 @@ function CodesContent() {
   const downloadPlaintexts = () => {
     if (!result) return;
     const content = `${result.plaintexts.join("\n")}\n`;
-    const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = `app-provision-kit-codes-${environment}-${Date.now()}.txt`;
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    URL.revokeObjectURL(url);
+    downloadText(`app-provision-kit-codes-${environment}-${Date.now()}.txt`, content, "text/plain;charset=utf-8");
+  };
+
+  const exportPlaintextCsv = () => {
+    if (!result) return;
+    const rows = result.plaintexts.map((plaintext, index) => {
+      const code = result.codes[index] ?? result.codes.find((item) => item.hint === `…${plaintext.slice(-4)}`);
+      return {
+        plaintextCode: plaintext,
+        id: code?.id ?? "",
+        label: code?.label ?? "",
+        status: code?.status ?? "",
+        createdAt: code?.createdAt ?? "",
+        expiresAt: code?.expiresAt ?? "",
+        maxRedemptions: code?.maxRedemptions ?? "",
+      };
+    });
+    downloadText(`app-provision-kit-codes-${environment}-${Date.now()}-plaintext.csv`, toCsv(rows, ["plaintextCode", "id", "label", "status", "createdAt", "expiresAt", "maxRedemptions"]), "text/csv;charset=utf-8");
+    notify("Plaintext CSV exported. Treat this file as sensitive.", "success");
+  };
+
+  const exportPlaintextJson = () => {
+    if (!result) return;
+    const rows = result.plaintexts.map((plaintext, index) => ({ plaintextCode: plaintext, code: result.codes[index] ?? null }));
+    downloadText(`app-provision-kit-codes-${environment}-${Date.now()}-plaintext.json`, JSON.stringify({ exportedAt: new Date().toISOString(), applicationId: selectedApplicationId, environment, warning: "Plaintext access codes. Store securely.", codes: rows }, null, 2), "application/json");
+    notify("Plaintext JSON exported. Treat this file as sensitive.", "success");
+  };
+
+  const downloadMetadata = async (format: "csv" | "json") => {
+    if (!selectedApplicationId) return;
+    try {
+      const response = await fetch(`/api/v1/admin/apps/${encodeURIComponent(selectedApplicationId)}/codes/export?environment=${environment}&format=${format}`, { credentials: "same-origin", cache: "no-store" });
+      if (!response.ok) throw new Error(`Export failed (${response.status}).`);
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `access-codes-${environment}-metadata.${format}`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      notify(`Safe code metadata exported as ${format.toUpperCase()} (no plaintext codes).`, "success");
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "Metadata export failed.", "error");
+    }
   };
 
   const toggleDisabled = async (code: CodeView) => {
@@ -439,6 +478,9 @@ function CodesContent() {
           </p>
         </div>
         <div className="actions">
+          <Link href="/code-templates" className="btn">Templates &amp; universal codes</Link>
+          <button type="button" className="btn" onClick={() => void downloadMetadata("csv")} disabled={!selectedApplicationId}>Export metadata CSV</button>
+          <button type="button" className="btn" onClick={() => void downloadMetadata("json")} disabled={!selectedApplicationId}>Export metadata JSON</button>
           <button type="button" className="btn" onClick={() => void load()} disabled={loading}>Refresh</button>
         </div>
       </div>
@@ -450,6 +492,8 @@ function CodesContent() {
             <div className="row">
               <button type="button" className="btn btn-sm" onClick={() => void copyPlaintexts()}>Copy all</button>
               <button type="button" className="btn btn-sm" onClick={downloadPlaintexts}>Export .txt</button>
+              <button type="button" className="btn btn-sm" onClick={exportPlaintextCsv}>Export CSV</button>
+              <button type="button" className="btn btn-sm" onClick={exportPlaintextJson}>Export JSON</button>
               <button type="button" className="btn btn-sm" onClick={() => setResult(null)}>Dismiss</button>
             </div>
           </div>
@@ -458,8 +502,21 @@ function CodesContent() {
               <div key={index} className="banner banner-warning">{notice}</div>
             ))}
             <textarea readOnly value={result.plaintexts.join("\n")} rows={Math.min(12, Math.max(3, result.plaintexts.length))} aria-label="Plaintext access codes" className="mono" />
+            <div className="stack" style={{ gap: 8 }}>
+              <h3 className="card-title">QR codes (generated locally in this console)</h3>
+              {result.plaintexts.length > 24 ? <p className="field-hint">Showing QR codes for the first 24 codes. All plaintext codes are included in the export buttons above.</p> : null}
+              <div className="row" style={{ alignItems: "flex-start", flexWrap: "wrap", gap: 12 }}>
+                {result.plaintexts.slice(0, 24).map((plaintext, index) => (
+                  <div key={`${plaintext}-${index}`} className="stack" style={{ gap: 4, alignItems: "center" }}>
+                    <QrCode text={plaintext} label={`QR code for access code ${index + 1}`} pixelSize={132} />
+                    <span className="mono" style={{ fontSize: 12 }}>{plaintext}</span>
+                  </div>
+                ))}
+              </div>
+              <p className="field-hint">QR codes are rendered locally from the plaintext value. No code or payload is sent to any external QR service.</p>
+            </div>
             <div className="banner banner-error">
-              Store these codes in a secure place now. The server cannot recover them: after this panel is dismissed, only digests and hints remain.
+              Store these codes in a secure place now. The server cannot recover them: after this panel is dismissed, only digests and hints remain. Exported plaintext CSV, JSON and text files are sensitive: anyone with them can redeem the codes. Metadata exports (safe fields only) are available from the page header.
             </div>
           </div>
         </div>

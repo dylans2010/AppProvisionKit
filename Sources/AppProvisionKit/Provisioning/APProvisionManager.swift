@@ -9,6 +9,45 @@ import Foundation
 public actor APProvisionManager {
     public let configuration: APConfiguration
 
+    // MARK: - Subsystems
+
+    /// Feature flags from verified snapshots. Reads are local; flags never grant capabilities.
+    public nonisolated let features: APFeatureManager
+    /// Typed remote configuration from verified snapshots.
+    public nonisolated let remoteConfiguration: APRemoteConfigurationManager
+    /// Application-defined capability evaluation with explicit-deny precedence.
+    public nonisolated let capabilities: APCapabilityManager
+    /// Provisioning profile metadata and deterministic local profile evaluation.
+    public nonisolated let profiles: APProvisioningProfileManager
+    /// Server-authoritative access group membership from verified snapshots.
+    public nonisolated let groups: APAccessGroupManager
+    /// Release channel state resolved by the server.
+    public nonisolated let releases: APReleaseManager
+    /// Headless update policy state. The SDK never installs updates.
+    public nonisolated let updates: APUpdateManager
+    /// Active announcements and local dismissal state. The SDK never displays UI.
+    public nonisolated let announcements: APAnnouncementManager
+    /// Maintenance and emergency state from verified snapshots.
+    public nonisolated let maintenance: APMaintenanceManager
+    /// Deterministic rollout evaluation over locally configured rollouts.
+    public nonisolated let rollouts: APRolloutManager
+    /// Access requests for installations without an access code.
+    public nonisolated let accessRequests: APAccessRequestManager
+    /// Device key and proof-of-possession management.
+    public nonisolated let devices: APDeviceTrustManager
+    /// Session storage and local validation.
+    public nonisolated let sessions: APSessionManager
+    /// The atomically published, integrity-protected application snapshot state.
+    public nonisolated let state: APApplicationStateManager
+    /// Unified event stream supporting multiple independent observers.
+    public nonisolated let events: APEventManager
+    /// Structured, privacy-conscious diagnostics.
+    public nonisolated let diagnostics: APDiagnosticsManager
+    /// Client-side security view over verified snapshots and observed events.
+    public nonisolated let security: APSecurityCenter
+    /// Passive network connectivity observer (advisory only).
+    public nonisolated let networkInspector: APNetworkInspector
+
     private struct Components: Sendable {
         let apiClient: APAPIClient
         let securityEngine: APSecurityEngine
@@ -17,6 +56,7 @@ public actor APProvisionManager {
         let policyManager: APPolicyManager
         let deviceManager: APDeviceManager
         let diagnostics: APDiagnosticsManager
+        let snapshotValidator: APSnapshotValidator
     }
 
     private let components: Components?
@@ -25,7 +65,8 @@ public actor APProvisionManager {
     private let codeValidator = APCodeValidator()
     private let policyEvaluator = APPolicyEvaluator()
 
-    private var state: APAccessState = .uninitialized
+    private var accessStateValue: APAccessState = .uninitialized
+    private var didPropagateCachedSnapshot = false
     private var summary: APAccessSummary
     private var policy: APAccessPolicy?
     private var isInitialized = false
@@ -61,43 +102,75 @@ public actor APProvisionManager {
         let initialSummary = APAccessSummary(state: .uninitialized, updatedAt: clock.now())
         self.summary = initialSummary
 
+        // Subsystems are lightweight actors over local state. None performs network
+        // or Keychain work during construction, so creating them eagerly is cheap
+        // and avoids forcing developers to initialize subsystems manually.
+        let diagnosticsManager = APDiagnosticsManager(configuration: configuration.logging, clock: clock)
+        let persistenceManager = APPersistenceManager(
+            secureStore: secureStore,
+            namespace: "\(configuration.applicationID).\(configuration.environment.rawValue)"
+        )
+        let sessionManager = APSessionManager(persistence: persistenceManager, clock: clock)
+        let eventsManager = APEventManager()
+        let stateManager = APApplicationStateManager(store: secureStore, clock: clock)
+        let inspector = APNetworkInspector()
+        self.diagnostics = diagnosticsManager
+        self.events = eventsManager
+        self.state = stateManager
+        self.sessions = sessionManager
+        self.features = APFeatureManager(clock: clock)
+        self.remoteConfiguration = APRemoteConfigurationManager(clock: clock)
+        self.capabilities = APCapabilityManager()
+        self.profiles = APProvisioningProfileManager()
+        self.groups = APAccessGroupManager()
+        self.releases = APReleaseManager()
+        self.updates = APUpdateManager(configuration: configuration)
+        self.announcements = APAnnouncementManager(store: secureStore, clock: clock)
+        self.maintenance = APMaintenanceManager(clock: clock)
+        self.rollouts = APRolloutManager()
+        self.security = APSecurityCenter(clock: clock)
+        self.networkInspector = inspector
+        self.networkInspector.start()
+
         do {
             try configuration.validate()
             let securityEngine = try APSecurityEngine(configuration: configuration)
-            let diagnostics = APDiagnosticsManager(configuration: configuration.logging, clock: clock)
-            let persistence = APPersistenceManager(
-                secureStore: secureStore,
-                namespace: "\(configuration.applicationID).\(configuration.environment.rawValue)"
-            )
             let apiClient: APAPIClient
             if let sleeper {
                 apiClient = APAPIClient(configuration: configuration, transport: transport, sleeper: sleeper)
             } else {
                 apiClient = APAPIClient(configuration: configuration, transport: transport)
             }
-            let sessionManager = APSessionManager(persistence: persistence, clock: clock)
             let policyManager = APPolicyManager(
                 configuration: configuration,
                 securityEngine: securityEngine,
-                policyStore: persistence.policy,
+                policyStore: persistenceManager.policy,
                 clock: clock,
-                diagnostics: diagnostics
+                diagnostics: diagnosticsManager
             )
-            let deviceManager = APDeviceManager(store: persistence.device, clock: clock)
+            let deviceManager = APDeviceManager(store: persistenceManager.device, clock: clock)
+            let validator = try APSnapshotValidator(configuration: configuration)
+            self.accessRequests = APAccessRequestManager(configuration: configuration, apiClient: apiClient, store: secureStore, clock: clock)
+            self.devices = APDeviceTrustManager(configuration: configuration, apiClient: apiClient, secureStore: secureStore, clock: clock)
             self.configurationError = nil
             self.components = Components(
                 apiClient: apiClient,
                 securityEngine: securityEngine,
-                persistence: persistence,
+                persistence: persistenceManager,
                 sessionManager: sessionManager,
                 policyManager: policyManager,
                 deviceManager: deviceManager,
-                diagnostics: diagnostics
+                diagnostics: diagnosticsManager,
+                snapshotValidator: validator
             )
         } catch let error as APConfigurationError {
+            self.accessRequests = APAccessRequestManager(configuration: configuration, apiClient: nil, store: secureStore, clock: clock)
+            self.devices = APDeviceTrustManager(configuration: configuration, apiClient: nil, secureStore: secureStore, clock: clock)
             self.configurationError = error
             self.components = nil
         } catch let error as APError {
+            self.accessRequests = APAccessRequestManager(configuration: configuration, apiClient: nil, store: secureStore, clock: clock)
+            self.devices = APDeviceTrustManager(configuration: configuration, apiClient: nil, secureStore: secureStore, clock: clock)
             if case .configuration(let configurationError) = error {
                 self.configurationError = configurationError
             } else {
@@ -105,6 +178,8 @@ public actor APProvisionManager {
             }
             self.components = nil
         } catch {
+            self.accessRequests = APAccessRequestManager(configuration: configuration, apiClient: nil, store: secureStore, clock: clock)
+            self.devices = APDeviceTrustManager(configuration: configuration, apiClient: nil, secureStore: secureStore, clock: clock)
             self.configurationError = .invalidSigningKey("configuration")
             self.components = nil
         }
@@ -113,7 +188,7 @@ public actor APProvisionManager {
     // MARK: - Observable state
 
     /// The current access state.
-    public var currentAccessState: APAccessState { state }
+    public var currentAccessState: APAccessState { accessStateValue }
 
     /// The current safe summary.
     public var currentSummary: APAccessSummary { summary }
@@ -122,15 +197,15 @@ public actor APProvisionManager {
     public var currentPolicy: APAccessPolicy? { policy }
 
     /// True when the policy or server places the application in maintenance or lockdown.
-    public var isMaintenanceMode: Bool { state == .maintenance }
+    public var isMaintenanceMode: Bool { accessStateValue == .maintenance }
 
     /// True unless the installed version or build is restricted.
-    public var isVersionSupported: Bool { state != .versionRestricted }
+    public var isVersionSupported: Bool { accessStateValue != .versionRestricted }
 
     /// A lifecycle snapshot for diagnostics.
     public var provisioningState: APProvisioningState {
         APProvisioningState(
-            accessState: state,
+            accessState: accessStateValue,
             isInitialized: isInitialized,
             hasStoredAuthorization: summary.authorizationID != nil,
             hasCachedPolicy: policy != nil,
@@ -140,7 +215,7 @@ public actor APProvisionManager {
 
     /// The authorization status matching the current access state.
     public var authorizationStatus: APAuthorizationStatus {
-        switch state {
+        switch accessStateValue {
         case .unrestricted: return .unrestricted
         case .authorized: return summary.isOfflineAuthorized ? .offlineAuthorized : .valid
         case .authorizationExpired: return .expired
@@ -156,7 +231,7 @@ public actor APProvisionManager {
         let id = UUID()
         let (stream, continuation) = AsyncStream<APAccessState>.makeStream(bufferingPolicy: .bufferingNewest(1))
         stateContinuations[id] = continuation
-        continuation.yield(state)
+        continuation.yield(accessStateValue)
         continuation.onTermination = { @Sendable [weak self] _ in
             Task { await self?.removeStateContinuation(id) }
         }
@@ -186,7 +261,8 @@ public actor APProvisionManager {
         requiredVersion: String? = nil,
         requiredBuild: String? = nil
     ) async {
-        state = newState
+        let previousAccessState = accessStateValue
+        accessStateValue = newState
         let newSummary = APAccessSummary(
             state: newState,
             message: message,
@@ -211,6 +287,19 @@ public actor APProvisionManager {
         if let diagnostics = components?.diagnostics {
             await diagnostics.noteAccessState(newState, offlineAuthorized: isOffline)
         }
+        events.emit(.accessStateChanged(newState))
+        if newState != previousAccessState {
+            switch newState {
+            case .authorizationRevoked:
+                events.emit(.authorizationRevoked)
+            case .authorizationExpired:
+                events.emit(.authorizationExpired)
+            case .maintenance:
+                events.emit(.maintenanceChanged(APMaintenanceState(active: true, message: message)))
+            default:
+                break
+            }
+        }
     }
 
     // MARK: - Public operations
@@ -220,13 +309,13 @@ public actor APProvisionManager {
     /// Concurrent calls share one initialization operation.
     @discardableResult
     public func initialize() async -> APAccessState {
-        if isInitialized, state != .uninitialized { return state }
+        if isInitialized, accessStateValue != .uninitialized { return accessStateValue }
         if let initializationTask {
             return await initializationTask.value
         }
         let task = Task { await self.performInitialize() }
         initializationTask = task
-        let result = isInitialized ? state : await task.value
+        let result = isInitialized ? accessStateValue : await task.value
         if initializationTask == task { initializationTask = nil }
         return result
     }
@@ -241,7 +330,7 @@ public actor APProvisionManager {
             await publish(.configurationError, message: error.userFacingMessage)
             throw error
         }
-        let previousState = state
+        let previousState = accessStateValue
         let validation = codeValidator.validate(code)
         guard validation.isValid, let normalized = validation.normalized else {
             let next: APAccessState = previousState.allowsAccess ? previousState : .authorizationRequired
@@ -291,7 +380,8 @@ public actor APProvisionManager {
                 message: "Access code redeemed. Session \(verified.claims.sessionID) established."
             )
             await publish(.authorized, message: policy?.customMessage, authorization: stored)
-            return .authorized
+            await syncSnapshot(identity: identity, authorizationToken: stored.token)
+            return accessStateValue
         } catch {
             let (mapped, nextState) = mapRedemptionFailure(error, previousState: previousState)
             await components.diagnostics.record(
@@ -355,6 +445,9 @@ public actor APProvisionManager {
             nextState = .uninitialized
         }
         await publish(nextState, message: nil)
+        if let identity = try? await components.deviceManager.ensureIdentity() {
+            await syncSnapshot(identity: identity, authorizationToken: nil)
+        }
     }
 
     /// Returns the installation identity, creating it when needed.
@@ -388,7 +481,7 @@ public actor APProvisionManager {
         guard let components else {
             return APHealthStatus(
                 logLevel: configuration.logging.level,
-                accessState: state,
+                accessState: accessStateValue,
                 isOfflineAuthorized: summary.isOfflineAuthorized,
                 lastPolicyFetchAt: nil,
                 lastSessionVerifyAt: nil,
@@ -414,6 +507,12 @@ public actor APProvisionManager {
         }
         await components.diagnostics.record(.initialization, level: .information, message: "Initialization started.")
         await publish(.initializing)
+        if !didPropagateCachedSnapshot {
+            didPropagateCachedSnapshot = true
+            if let cached = await state.loadCachedSnapshot() {
+                await propagateSnapshot(cached, previous: nil)
+            }
+        }
 
         let identity: APDeviceIdentity
         do {
@@ -432,7 +531,7 @@ public actor APProvisionManager {
         }
         policy = signed.policy
         let evaluation = evaluate(signed.policy)
-        let result = await resolve(
+        _ = await resolve(
             signed: signed,
             evaluation: evaluation,
             identity: identity,
@@ -441,8 +540,10 @@ public actor APProvisionManager {
             preferRefresh: false,
             registerDevice: configuration.registersDeviceOnInitialize
         )
+        let storedToken = (await components.sessionManager.storedAuthorization())?.token
+        await syncSnapshot(identity: identity, authorizationToken: storedToken)
         isInitialized = true
-        return result
+        return accessStateValue
     }
 
     private func performRefreshAccess() async -> APAccessState {
@@ -466,7 +567,7 @@ public actor APProvisionManager {
         }
         policy = signed.policy
         let evaluation = evaluate(signed.policy)
-        let result = await resolve(
+        _ = await resolve(
             signed: signed,
             evaluation: evaluation,
             identity: identity,
@@ -475,8 +576,176 @@ public actor APProvisionManager {
             preferRefresh: true,
             registerDevice: false
         )
+        let storedToken = (await components.sessionManager.storedAuthorization())?.token
+        await syncSnapshot(identity: identity, authorizationToken: storedToken)
         isInitialized = true
-        return result
+        return accessStateValue
+    }
+
+    // MARK: - Verified application snapshot
+
+    /// Applies one verified snapshot to every subsystem and emits change events.
+    private func propagateSnapshot(_ snapshot: APApplicationSnapshot, previous: APApplicationSnapshot?) async {
+        let before: APApplicationSnapshot?
+        if let previous {
+            before = previous
+        } else {
+            before = await state.currentSnapshot
+        }
+        await features.apply(snapshot)
+        await remoteConfiguration.apply(snapshot)
+        await capabilities.apply(snapshot)
+        await profiles.apply(snapshot)
+        await groups.apply(snapshot)
+        await releases.apply(snapshot)
+        await updates.apply(snapshot)
+        await maintenance.apply(snapshot)
+        await announcements.apply(snapshot)
+        await rollouts.apply(snapshot)
+        await security.apply(snapshot)
+        events.emit(.snapshotUpdated(snapshot.revision))
+        if before == nil || before?.publicState.features != snapshot.publicState.features || before?.authorized?.features != snapshot.authorized?.features {
+            events.emit(.featureFlagsUpdated)
+        }
+        if before == nil || before?.publicState.configuration != snapshot.publicState.configuration || before?.authorized?.configuration != snapshot.authorized?.configuration {
+            events.emit(.remoteConfigurationUpdated)
+        }
+        if before == nil || before?.publicState.announcements != snapshot.publicState.announcements || before?.authorized?.announcements != snapshot.authorized?.announcements {
+            events.emit(.announcementsUpdated)
+        }
+        if before == nil || before?.publicState.maintenance != snapshot.publicState.maintenance || before?.authorized?.maintenance != snapshot.authorized?.maintenance {
+            events.emit(.maintenanceChanged(snapshot.authorized?.maintenance ?? snapshot.publicState.maintenance))
+        }
+        let oldCapabilities = before?.authorized?.activeCapabilities ?? []
+        let newCapabilities = snapshot.authorized?.activeCapabilities ?? []
+        if before == nil || oldCapabilities != newCapabilities {
+            events.emit(.capabilitiesChanged(snapshot.activeCapabilities))
+        }
+    }
+
+    /// Fetches, verifies, and atomically applies the application snapshot.
+    /// Failures are non-fatal so the legacy policy/session flows keep working
+    /// when the snapshot endpoint is not available.
+    private func syncSnapshot(identity: APDeviceIdentity, authorizationToken: String?) async {
+        guard let components else { return }
+        do {
+            let envelope = try await components.apiClient.fetchSnapshot(
+                context: makeContext(identity: identity),
+                platform: identity.platform,
+                authorizationToken: authorizationToken,
+                channel: nil
+            )
+            let previous = await state.currentSnapshot
+            let verified = try await state.applyVerified(
+                envelope: envelope,
+                validator: components.snapshotValidator,
+                configuration: configuration,
+                now: clock.now()
+            )
+            if previous?.snapshotRevision != verified.snapshotRevision || previous?.issuedAt != verified.issuedAt {
+                await propagateSnapshot(verified, previous: previous)
+            }
+            if verified.authorized == nil, let errorCode = verified.publicState.authorizationError {
+                await handleSnapshotAuthorizationError(errorCode)
+            }
+        } catch {
+            await components.diagnostics.record(
+                .network,
+                level: .debug,
+                message: "Snapshot sync skipped: \(APRedaction.redact(String(describing: error)))"
+            )
+        }
+    }
+
+    /// Applies a verified revocation or device restriction reported by a signed snapshot.
+    private func handleSnapshotAuthorizationError(_ code: String) async {
+        guard let components else { return }
+        switch code {
+        case "revoked", "policy_changed", "invalid_token":
+            if await components.sessionManager.storedAuthorization() != nil {
+                try? await components.sessionManager.clear()
+                if accessStateValue.allowsAccess {
+                    let message = code == "policy_changed"
+                        ? "The access policy changed and the authorization is no longer valid."
+                        : "The authorization was revoked."
+                    await publish(.authorizationRevoked, message: message)
+                }
+            }
+        case "device_revoked":
+            await devices.markRevoked()
+            if accessStateValue == .authorized {
+                await publish(.deviceRestricted, message: "This installation has been revoked.")
+            }
+        case "expired":
+            if accessStateValue == .authorized {
+                await publish(.authorizationExpired, message: "The authorization has expired. Enter an access code.")
+            }
+        default:
+            break
+        }
+    }
+
+    // MARK: - Capabilities and diagnostics
+
+    /// True when the capability is granted by the verified snapshot and not denied.
+    public func hasCapability(_ capability: APCapabilityID) async -> Bool {
+        await capabilities.has(capability)
+    }
+
+    /// True when the capability is granted by the verified snapshot and not denied.
+    public func hasCapability(_ capability: String) async -> Bool {
+        await capabilities.has(capability)
+    }
+
+    /// The capabilities granted by the latest verified snapshot. Denied capabilities are excluded.
+    public var activeCapabilities: Set<APCapabilityID> {
+        get async { await capabilities.activeCapabilities }
+    }
+
+    /// Builds a structured, redacted developer diagnostic report.
+    /// Diagnostics never bypass authorization and never include tokens or secrets.
+    public func diagnosticReport() async -> APDiagnosticReport {
+        let snapshot = await state.currentSnapshot
+        let storedAuth: APStoredAuthorization?
+        let cachedPolicy: APSignedPolicy?
+        if let components {
+            storedAuth = await components.sessionManager.storedAuthorization()
+            cachedPolicy = await components.policyManager.usableCachedPolicy(now: clock.now())
+        } else {
+            storedAuth = nil
+            cachedPolicy = nil
+        }
+        var checks: [APDiagnosticCheck] = []
+        checks.append(contentsOf: APIntegrationInspector().inspect(
+            configuration: configurationError == nil ? configuration : nil,
+            accessState: accessStateValue,
+            hasStoredAuthorization: storedAuth != nil,
+            hasCachedPolicy: cachedPolicy != nil,
+            snapshotAvailable: snapshot != nil,
+            authorizationExpiresAt: storedAuth?.claims.expiresAt,
+            now: clock.now()
+        ))
+        checks.append(contentsOf: APEnvironmentInspector().inspect(
+            configuration: configuration,
+            policyEnvironment: cachedPolicy?.policy.environment ?? policy?.environment,
+            snapshot: snapshot
+        ))
+        if let snapshot {
+            checks.append(contentsOf: APConfigurationDiagnostics().inspect(snapshot: snapshot.authorized?.configuration ?? snapshot.publicState.configuration))
+        }
+        checks.append(contentsOf: networkInspector.inspect(serverReachable: nil))
+        if let components {
+            checks.append(APStorageDiagnostics().check(store: components.persistence.keychain))
+        }
+        let securityDiagnostics = await security.diagnostics()
+        checks.append(contentsOf: securityDiagnostics.checks(configuration: configurationError == nil ? configuration : nil, snapshot: snapshot))
+        let trustState = await devices.trustState
+        checks.append(APDiagnosticCheck(id: "device.trust", title: "Device trust", status: trustState == .invalid || trustState == .revoked ? .warning : (trustState == .posVerified ? .pass : .unknown), detail: "Device trust state: \(trustState.rawValue). Proof of possession is optional unless required by policy.", category: "device"))
+        if let policy {
+            let evaluation = evaluate(policy)
+            checks.append(APDiagnosticCheck(id: "policy.evaluation", title: "Policy evaluation", status: .pass, detail: "Policy revision \(policy.revision) evaluated with outcome \(String(describing: evaluation.outcome)).", category: "policy"))
+        }
+        return await diagnostics.makeReport(checks: checks)
     }
 
     // MARK: - Policy loading
