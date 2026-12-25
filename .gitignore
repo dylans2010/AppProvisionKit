@@ -1,0 +1,31 @@
+# macOS
+.DS_Store
+
+# Swift Package Manager
+.build/
+.swiftpm/
+*.xcodeproj
+xcuserdata/
+Package.resolved
+
+# Console
+Console/node_modules/
+Console/.next/
+Console/out/
+Console/coverage/
+Console/.env
+Console/.env.local
+Console/.env.*.local
+*.tsbuildinfo
+Console/next-env.d.ts
+
+# Secrets and local data
+.env
+.env.local
+.env.*.local
+*.p8
+*.pem
+*.key
+
+# Logs
+*.log
